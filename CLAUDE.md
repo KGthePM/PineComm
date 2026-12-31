@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.34)
+# PineComm — walkie-talkie radio (v2.35)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -84,7 +84,12 @@ question stay on the member. Not done yet: Siri picking a channel.
 - Page (v2.34): `cur` is the channel, `chPath()` every call's path, `chKey()` every per-channel storage key (id + `uid`, because a new box can get an old number; channel 1 keeps the old keys).
   Anything that waits on the network and then touches the log or the status must note `cur` first and check `isCur()` after. `switchTo()` never stops a turn: it marks it `gone`, the
   message still goes to its own channel, and the answer comes with that channel's next sync. Names from other computers go in with `textContent` only.
-  The Hermie/Local button only shows on channel 1. With one channel there is no pill; tapping the version number opens the same panel for pairing.
+  The Hermie/Local button only shows on channel 1. With one channel there is no pill; Settings, or tapping the version number, opens the same panel for pairing.
+- Settings on the page (v2.35): `GET /setup`, `POST /setup/pin {"pin","current"}` (empty `pin` removes it), `/setup/code`, `/setup/forget {"id"}`, `/hub/members` and
+  `/hub/members/remove {"id"}`. All go through `_owner()`: with a PIN set they need its cookie as well as the token, since devices from before the PIN still have the token.
+  Anything a user has to set up belongs here, not only in a terminal command. `#nopin` reminds once per device. `install.sh` asks for a PIN too (`setup_pin`, not with `--yes`).
+- Open dialogs with `openSheet()` and close on an outside tap with `tapOut()`, or a double tap closes what it just opened. The update panel is inline on purpose:
+  as a bottom sheet over a dimmed page it was missed.
 
 ## Install and ops
 - `install.sh` (Linux): install or repair by default, `--update`, `--uninstall`, `--reconfigure`; `--help` lists the rest. Named functions

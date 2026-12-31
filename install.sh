@@ -380,11 +380,17 @@ ask_setting() { # KEY PROMPT
   [[ -z $answer ]] || SET[$1]=$answer
 }
 
+# read_secret VAR PROMPT: like read_answer, but nothing shows while typing.
+read_secret() {
+  local line
+  printf '%s' "$2" >&2
+  IFS= read -rs line || die "No answer. To install without questions, use --yes."
+  printf '\n' >&2
+  printf -v "$1" '%s' "$line"
+}
 read_key() { # PROMPT
   local key
-  printf '%s' "$1" >&2
-  IFS= read -rs key || die "No answer. To install without questions, use --yes."
-  printf '\n' >&2
+  read_secret key "$1"
   SET[PINECOMM_API_KEY]=$key
 }
 
@@ -584,6 +590,34 @@ If it mentions HTTPS certificates: https://tailscale.com/kb/1153/enabling-https"
   fi
 }
 
+# setup_pin: ask for the page's PIN once. Later changes are made on the page, under Settings.
+setup_pin() {
+  local pin again
+  if [[ -f $APP_DIR/pin.json ]]; then
+    step "Keeping the page's PIN."
+    return 0
+  fi
+  [[ $YES == 0 ]] || return 0
+  step "A PIN for the page (each device enters it once)"
+  say "Without one, anyone on your tailnet who opens the page can use your assistant."
+  while :; do
+    read_secret pin "PIN, 4 to 8 digits (leave blank for none): "
+    if [[ -z $pin ]]; then
+      say "No PIN. You can set one on the page later, under Settings."
+      return 0
+    fi
+    if [[ ! $pin =~ ^[0-9]{4,8}$ ]]; then
+      say "A PIN is 4 to 8 digits."
+      continue
+    fi
+    read_secret again "The same PIN again: "
+    [[ $pin == "$again" ]] && break
+    say "Those two don't match."
+  done
+  printf '%s\n' "$pin" | "$PY" "$APP_DIR/server.py" set-pin --stdin || die "The PIN couldn't be saved."
+  say "PIN saved."
+}
+
 finish() {
   local skip=(link) broken=0 link='' IFS=,
   [[ $SERVICE == 1 ]] || skip+=(token running service linger)
@@ -729,7 +763,7 @@ do_uninstall() {
 
 # The whole install, in order. Everything up to check_share only looks.
 STEPS=(check_system check_service check_port check_share
-  setup_packages setup_config test_assistant setup_whisper setup_service setup_tailscale finish)
+  setup_packages setup_config setup_pin test_assistant setup_whisper setup_service setup_tailscale finish)
 UPDATE_STEPS=(check_update do_update)
 UNINSTALL_STEPS=(do_uninstall)
 

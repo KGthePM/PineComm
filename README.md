@@ -39,8 +39,8 @@ git clone https://github.com/KGthePM/PineComm.git && cd PineComm && ./install.sh
 
 It checks your computer before changing anything. Then it:
 
-1. asks for your assistant's address, model and key, and what the assistant should call you. Enter keeps the default,
-   and it finds a Hermes key by itself
+1. asks for your assistant's address, model and key, what the assistant should call you, and a PIN for the page. Enter
+   keeps the default, and it finds a Hermes key by itself
 2. tests that your assistant answers
 3. downloads the speech model (about 145 MB, once)
 4. sets PineComm up to run in the background, from the folder you cloned
@@ -127,9 +127,9 @@ loginctl enable-linger    # keep running after you log out
 - **Without a PIN, anyone who can open the page can use your assistant.** The page contains its own access token, so the
   token does not keep out other people on your tailnet. They can also press the update button, which only ever installs
   the newest version from the place you cloned.
-- **To add a PIN**, run `.venv/bin/python server.py set-pin`. Each device asks for it once, then stays unlocked for a year
-  after its last use. The Siri Shortcut isn't affected. `server.py clear-pin` removes it. Forgot it? Run `set-pin` again,
-  which also makes every device ask once more.
+- **To add, change or remove the PIN**, open Settings on the page. Each device asks for it once, then stays unlocked for a
+  year after its last use. The Siri Shortcut isn't affected. Forgot it? On the computer, run
+  `.venv/bin/python server.py set-pin`, which also makes every device ask once more.
 - Devices that opened the page before you set the PIN may still have the token. `server.py new-token` replaces it, and
   prints what to do next. If you share your tailnet, also restrict the port with Tailscale access rules.
 - Uploaded files are served without a token to anyone who has the link.

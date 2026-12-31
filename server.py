@@ -1041,6 +1041,20 @@ def _session_ok(pin, cookie):
         return True
 
 
+def _save_pin(pin):
+    """Set the PIN. Every device has to enter it, since sessions belong to the old one's salt."""
+    salt = secrets.token_hex(16)
+    _write_private(PIN_FILE, {"salt": salt, "hash": _pin_hash(pin, salt, PIN_ROUNDS), "rounds": PIN_ROUNDS})
+
+
+def _remove_pin():
+    for path in (PIN_FILE, SESSIONS_FILE):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
 def _try_pin(guess):
     """(new cookie, "", 0) if the PIN is right, else (None, what to say, seconds to wait)."""
     with _pin_lock:
@@ -1239,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, b'{"error":"PineComm couldn\'t save this there. Is its disk full?"}', "application/json")
             return
         if key is None:
-            self._send(403, b'{"error":"That code is wrong, used or older than 10 minutes. Make a new one with: server.py pair"}',
+            self._send(403, b'{"error":"That code is wrong, used or older than 10 minutes. Get a new one"}',
                        "application/json")
             return
         self._send(200, json.dumps({"key": key, "name": CHANNEL_NAME, "box": BOX_NAME, "version": VERSION}).encode(),
@@ -1464,16 +1478,75 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = bool(body.left)
         self._ch_answer(member, status, json.dumps(answer).encode())
 
-    def _hub_members(self):
-        """POST /hub/members {"address", "code", "name"}: pair another PineComm from the page."""
-        raw = self._check_token()
-        if raw is None:
+    # --- settings on the page (v2.35) ---
+    def _owner(self):
+        """May this device change the setup? The token alone isn't enough once there's a PIN: a device
+        that had the page open before the PIN was set still has the token."""
+        if self.headers.get("X-Pinecomm-Token") == TOKEN and self._unlocked():
+            return True
+        self._send(403, b'{"error":"Reload the page and enter your PIN first"}', "application/json")
+        return False
+
+    def _setup_post(self):
+        body = self._small_json()
+        if body is None or not self._owner():
             return
         try:
-            body = json.loads(raw)
-            address, code, name = (str(body.get(k) or "").strip() for k in ("address", "code", "name"))
-        except (ValueError, AttributeError):
-            address = code = name = ""
+            if self.path == "/setup/pin":
+                self._setup_pin(body)
+            elif self.path == "/setup/code":
+                self._send(200, json.dumps({"code": make_pair_code(), "seconds": PAIR_CODE_S, "address": phone_link()}).encode(),
+                           "application/json")
+            elif self.path == "/setup/forget":  # a hub that may use this PineComm
+                wanted = str(body.get("id") or "")
+                gone = [k["hash"] for k in _load_hub_keys() if wanted and k["hash"][:16] == wanted]
+                for digest in gone:
+                    _forget_hub_key(digest)
+                self._send(200 if gone else 404, json.dumps({"ok": bool(gone)}).encode(), "application/json")
+            elif self.path == "/hub/members":
+                self._hub_members(body)
+            elif self.path == "/hub/members/remove":
+                member, told = remove_member(str(body.get("id") or ""))
+                self._send(200 if member else 404, json.dumps({"ok": bool(member), "told": told}).encode(), "application/json")
+            else:
+                self._send(404, b"not found", "text/plain")
+        except (OSError, ValueError) as e:
+            print("setup not saved: %s" % e, flush=True)
+            self._send(500, b'{"error":"PineComm couldn\'t save this. Is its disk full?"}', "application/json")
+
+    def _setup_pin(self, body):
+        """{"pin", "current"}: set or change the PIN, or remove it with an empty one. Changing it takes the current one."""
+        new = body.get("pin")
+        if not isinstance(new, str) or (new and not re.fullmatch(r"[0-9]{4,8}", new)):
+            self._send(400, b'{"error":"A PIN is 4 to 8 digits"}', "application/json")
+            return
+        if _load_pin() is not None:
+            current = body.get("current")
+            cookie, error, wait = _try_pin(current if isinstance(current, str) else "")
+            if cookie is None:
+                if wait:
+                    error = "Too many wrong PINs. Try again in %d minutes" % ((wait + 59) // 60)
+                elif error.startswith("Wrong"):
+                    error = "That's not your current PIN"
+                self._send(403, json.dumps({"error": error}).encode(), "application/json")
+                return
+        cookie = ""
+        if new:
+            _save_pin(new)
+            cookie = _try_pin(new)[0]  # this device has just shown it knows the PIN
+        else:
+            _remove_pin()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "11")
+        if cookie:
+            self._send_cookie(cookie)
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+
+    def _hub_members(self, body):
+        """POST /hub/members {"address", "code", "name"}: pair another PineComm from the page."""
+        address, code, name = (str(body.get(k) or "").strip() for k in ("address", "code", "name"))
         if not address or not code:
             self._send(400, b'{"error":"Fill in the address and the code"}', "application/json")
             return
@@ -1776,11 +1849,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             self._send(200, json.dumps(update_status(self.path.endswith("force=1"))).encode(), "application/json")
+        elif self.path == "/setup":
+            if not self._owner():
+                return
+            self._send(200, json.dumps({
+                "pin": _load_pin() is not None,
+                "hubs": [{"id": k["hash"][:16], "name": k.get("label", "?"), "added": k.get("added", "")} for k in _load_hub_keys()],
+                "boxes": [{"id": i, "name": m["name"], "box": m["box"]} for i, m in _members_or_none().items()],
+            }).encode(), "application/json")
         elif self.path == "/channels":
             if self.headers.get("X-Pinecomm-Token") != TOKEN:
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
-            self._send(200, json.dumps({"channels": list_channels()}).encode(), "application/json")
+            self._send(200, json.dumps({"channels": list_channels(), "pin": _load_pin() is not None}).encode(), "application/json")
         elif self.path.startswith("/ch/"):
             self._ch_get()
         elif self.path == "/hub/whoami":
@@ -1835,8 +1916,8 @@ class Handler(BaseHTTPRequestHandler):
             self._unlock()
         elif self.path.startswith("/ch/"):
             self._ch_post()
-        elif self.path == "/hub/members":
-            self._hub_members()
+        elif self.path.startswith(("/setup/", "/hub/members")):
+            self._setup_post()
         elif self.path == "/hub/pair":
             self._hub_pair()
         elif self.path == "/hub/unpair":
@@ -2606,6 +2687,12 @@ def serve():
 
 
 def set_pin(args):
+    if args == ["--stdin"]:  # for install.sh, which has asked already
+        pin = sys.stdin.readline().strip()
+        if not re.fullmatch(r"[0-9]{4,8}", pin):
+            return 1
+        _save_pin(pin)
+        return 0
     try:
         pin = getpass.getpass("New PIN, 4 to 8 digits (nothing shows as you type): ").strip()
         if not re.fullmatch(r"[0-9]{4,8}", pin):
@@ -2617,8 +2704,7 @@ def set_pin(args):
     except (EOFError, KeyboardInterrupt):
         print("\nNothing changed.", file=sys.stderr)
         return 1
-    salt = secrets.token_hex(16)
-    _write_private(PIN_FILE, {"salt": salt, "hash": _pin_hash(pin, salt, PIN_ROUNDS), "rounds": PIN_ROUNDS})
+    _save_pin(pin)
     print("PIN set. Each device is asked for it once, the next time it opens the page. The Siri Shortcut isn't affected.\n"
           "Devices that opened the page before now may still have its token. To shut those out too: server.py new-token")
     return 0
@@ -2626,11 +2712,7 @@ def set_pin(args):
 
 def clear_pin(args):
     had = os.path.exists(PIN_FILE)
-    for path in (PIN_FILE, SESSIONS_FILE):
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+    _remove_pin()
     print("PIN removed. The page opens without one." if had else "There was no PIN.")
     return 0
 
@@ -2647,10 +2729,15 @@ def new_token(args):
     return 0
 
 
-def pair(args):
+def make_pair_code():
     code = "".join(secrets.choice(PAIR_LETTERS) for _ in range(8))
-    _write_private(PAIR_CODE_FILE, {"hash": _sha256(code), "expires": time.time() + PAIR_CODE_S, "tries": 0})
-    shown, link = code[:4] + "-" + code[4:], phone_link()
+    with _hub_lock:
+        _write_private(PAIR_CODE_FILE, {"hash": _sha256(code), "expires": time.time() + PAIR_CODE_S, "tries": 0})
+    return code[:4] + "-" + code[4:]
+
+
+def pair(args):
+    shown, link = make_pair_code(), phone_link()
     print("Pairing code: %s   (works once, for 10 minutes)" % shown)
     if link:
         print("\nOn the computer whose page you use, in its PineComm folder, run:\n"
@@ -2927,14 +3014,22 @@ def boxes(args):
     return 1 if down else 0
 
 
+def remove_member(cid):
+    """(member, did it forget our key) or (None, False) if there's no such channel."""
+    with _members_lock:
+        members = _load_members()
+        member = members.pop(cid, None)
+        if member is None:
+            return None, False
+        _write_private(MEMBERS_FILE, members)
+    return member, _drop_key(member)
+
+
 def remove_box(args):
-    members = _load_members()
-    if len(args) != 1 or args[0] not in members:
+    member, told = remove_member(args[0]) if len(args) == 1 else (None, False)
+    if member is None:
         print("Usage: server.py remove-box NUMBER, with a number from `server.py boxes` (not 1)", file=sys.stderr)
         return 2
-    member = members.pop(args[0])
-    told = _drop_key(member)
-    _write_private(MEMBERS_FILE, members)
     print("Removed %s on %s." % (member["name"], member["box"]))
     if not told:
         print("It couldn't be reached, so it still accepts the old key. On that computer, run: server.py unpair")
