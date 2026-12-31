@@ -1,4 +1,5 @@
-# Assumes the repo is at ~/PineComm. Copy to ~/.config/systemd/user/pinecomm.service
+# ./install.sh writes this for you with the right folder. By hand: change the two ~/PineComm
+# (%h) paths to your PineComm folder and copy it to ~/.config/systemd/user/pinecomm.service
 [Unit]
 Description=PineComm walkie-talkie
 

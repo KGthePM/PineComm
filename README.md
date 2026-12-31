@@ -29,6 +29,14 @@ your assistant, and the answer streams back to the page. It was built for
 ## Install
 
 ```bash
+git clone https://github.com/KGthePM/PineComm.git && cd PineComm && ./install.sh
+```
+
+It checks your computer first, asks a few questions, and ends with the link to open on your phone.
+
+### By hand
+
+```bash
 git clone https://github.com/KGthePM/PineComm.git ~/PineComm && cd ~/PineComm
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt

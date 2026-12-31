@@ -1712,7 +1712,7 @@ def doctor(args):
     if as_json:
         print(json.dumps(results, indent=1))
         return 1 if failed else 0
-    link = "" if "tailscale" in skip else phone_link()
+    link = "" if skip & {"tailscale", "link"} else phone_link()
     print("\n%s" % ("%d thing%s to fix." % (failed, "" if failed == 1 else "s") if failed else "Nothing is broken."))
     if link:
         print("On your phone: %s\nSiri guide:    %s/guide" % (link, link))

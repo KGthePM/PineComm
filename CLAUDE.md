@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.23)
+# PineComm — walkie-talkie radio (v2.24)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -43,6 +43,10 @@ Tailnet-only. Never funnel it; never expose ports.
 - Doctor (v2.23): `.venv/bin/python server.py doctor [--json] [--quick]`, exit 1 if anything failed. To add a check, write
   `_check_x(quick)` returning `(status, message, fix)` and list it in `CHECKS`. Checks only read, and never print the key or token.
   `PINECOMM_DOCTOR_SKIP=service,tailscale` leaves checks out. New subcommands go in `COMMANDS`.
+- `install.sh` (v2.24): named functions run in order from `STEPS`; everything up to `check_share` only looks, so a new step that
+  changes things goes after it. It never writes `config.env` (except `--reconfigure` or a retry prompt, with a `.bak`), the token,
+  prompt, messages or flag files. It reuses server.py (`ours`, `check_result`) for ports, Tailscale and the assistant, so fix those there.
+  Keep it `shellcheck` clean: `docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:stable install.sh`.
 - A terminal opened by Hermes exports `PYTHONPATH`, which breaks this venv's numpy: `unset PYTHONPATH` before running things by hand.
 - `tests/fake_api.py` (v2.22) — stand-in assistant: `python3 tests/fake_api.py --port 9642 --key test`. Test in a copy of the
   repo with an empty `HOME` and its own `PINECOMM_PORT`, never against the live files.
