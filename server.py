@@ -1,0 +1,1307 @@
+#!/usr/bin/env python3
+"""PineComm — tailnet-only walkie-talkie for your AI assistant.
+
+Hold-to-talk page (served over `tailscale serve`) -> audio -> local Whisper
+-> Hermes api_server (OpenAI-compatible, same brain as Telegram Hermie)
+-> text reply shown on the page. Hermes may also push a Telegram voice
+bubble itself when the chair decides the reply is worth hearing elsewhere.
+"""
+import asyncio
+import base64
+import hashlib
+import html
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+TOKEN_FILE = os.path.join(APP_DIR, "token.txt")
+HTML_FILE = os.path.join(APP_DIR, "index.html")
+MEDIA_DIR = os.path.join(APP_DIR, "media")
+
+
+def _load_config():
+    """config.env (private, not in git): KEY=VALUE lines. Real environment variables win."""
+    try:
+        with open(os.path.join(APP_DIR, "config.env")) as f:
+            for line in f:
+                key, eq, value = line.strip().partition("=")
+                if eq and not key.startswith("#"):
+                    os.environ.setdefault(key.strip(), value.strip().strip('"'))
+    except FileNotFoundError:
+        pass
+
+
+_load_config()
+USER_NAME = os.environ.get("PINECOMM_USER_NAME", "User")  # what the brain calls the speaker
+os.makedirs(MEDIA_DIR, exist_ok=True)
+MAX_MEDIA_BYTES = 500 * 1024 * 1024  # 500 MB ceiling for photos/videos
+
+# Prune uploads older than 30 days at startup (vision sidecars prune too)
+_now = time.time()
+for _name in os.listdir(MEDIA_DIR):
+    _p = os.path.join(MEDIA_DIR, _name)
+    try:
+        if os.path.isfile(_p) and (_now - os.path.getmtime(_p)) > 30 * 86400:
+            os.unlink(_p)
+    except OSError:
+        pass
+
+# Content-Type -> (extension, kind); kind drives how the page renders it.
+MEDIA_TYPES = {
+    "image/jpeg": (".jpg", "image"),
+    "image/png": (".png", "image"),
+    "image/gif": (".gif", "image"),
+    "image/webp": (".webp", "image"),
+    "image/heic": (".heic", "image"),
+    "image/heif": (".heic", "image"),
+    "video/mp4": (".mp4", "video"),
+    "video/quicktime": (".mov", "video"),
+    "video/webm": (".webm", "video"),
+    "video/x-m4v": (".m4v", "video"),
+}
+EXT_CONTENT_TYPES = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp", ".heic": "image/heic",
+    ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+    ".m4v": "video/x-m4v",
+}
+
+BIND_HOST = "127.0.0.1"
+BIND_PORT = int(os.environ.get("PINECOMM_PORT", "8790"))
+
+# Play-to-speak: edge-tts voice, same as the gateway's tts config.
+TTS_VOICE = "en-US-AriaNeural"
+TTS_MAX_CHARS = 2000
+
+async def _tts_synthesize(text: str, out_path: str) -> None:
+    import edge_tts
+    communicate = edge_tts.Communicate(text, TTS_VOICE)
+    await communicate.save(out_path)
+
+API_BASE = os.environ.get("PINECOMM_API_BASE", "http://127.0.0.1:8642")
+API_MODEL = os.environ.get("PINECOMM_MODEL", "hermes-agent")
+API_KEY = os.environ.get("PINECOMM_API_KEY", "")
+# No key set: use the local Hermes one.
+for _path in () if API_KEY else (os.path.expanduser("~/.hermes/.env"),):
+    try:
+        with open(_path) as f:
+            for line in f:
+                if line.startswith("API_SERVER_KEY="):
+                    API_KEY = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+
+CHAT_TIMEOUT_S = 110
+
+# Quick "on it" (v2.8): shown when Hermie starts using a tool (those turns run
+# ~30s, plain answers ~5s) or has said nothing for ACK_AFTER_S. Never recorded.
+ACK_AFTER_S = 6.0
+ACK_TEXT = "On it — give me a moment."
+PING_EVERY_S = 10.0  # SSE keepalive; the page gives up after 40s of silence
+
+DEFAULT_PROMPT = """You are Hermie, a helpful assistant receiving a message via PineComm, a hold-to-talk walkie-talkie web app. The text is a Whisper transcript of the user's voice, so it may have small transcription errors; infer intent generously.
+
+- Reply in <=3 short conversational sentences, spoken style. No markdown, no links, no code blocks, no tables: this may be read aloud.
+- The user is waiting on the line, so aim to answer within about 20 seconds. If you use tools, stop at the first reliable source, then say what you found and how sure you are.
+- Attachments: photos are included in the message itself. Videos and files are saved at the path given in the message; use your tools on them if you have any.
+"""
+
+
+def _load_prompt():
+    """prompt.txt (private, not in git) replaces the default prompt."""
+    try:
+        with open(os.path.join(APP_DIR, "prompt.txt")) as f:
+            return f.read()
+    except FileNotFoundError:
+        return DEFAULT_PROMPT
+
+
+SYSTEM_PROMPT = _load_prompt()
+
+whisper_model = None
+
+# --- finished-turn store (background-survivable replies, v1.5) ---
+# Every completed brain answer is recorded here regardless of whether the
+# phone stayed connected, so a page that was suspended by iOS can collect
+# the full reply when it comes back.
+REPLIES_FILE = os.path.join(APP_DIR, "replies.json")
+REPLIES_MAX = 200
+
+
+def _load_replies():
+    try:
+        with open(REPLIES_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def _save_replies():
+    try:
+        tmp = REPLIES_FILE + ".part"
+        with open(tmp, "w") as f:
+            json.dump(replies, f)
+        os.replace(tmp, REPLIES_FILE)
+    except OSError:
+        pass
+
+
+replies = _load_replies()
+
+
+def _record_reply(text, reply_text, turn_id=None, **flags):
+    """Save one finished turn. flags: error="..." (no answer) or partial=True
+    (answer cut off), so a phone that was asleep still learns what happened."""
+    replies.append({"id": turn_id or secrets.token_hex(8), "ts": time.time(),
+                    "transcript": text, "reply": reply_text, **flags})
+    del replies[:-REPLIES_MAX]
+    _save_replies()
+
+
+# --- conversation memory (v2.13) ---
+# Hermes names a session after the system prompt + FIRST user message, and its
+# long-term recall (slower than a turn waits) reaches the NEXT turn of the same
+# session. So both must stay fixed for a whole conversation: never trim messages
+# from the front. Instead a conversation ends when the user goes quiet or it gets
+# long, and the next one starts with a short, frozen recap. That bounds the
+# prompt; anything older is the long-term memory's job.
+CONVO_FILE = os.path.join(APP_DIR, "conversation.json")
+CONVO_IDLE_S = 2 * 3600
+CONVO_MAX_TURNS = 24
+RECAP_TURNS = 6
+RECAP_MAX_AGE_S = 48 * 3600
+RECAP_CHARS = 400  # per side of a turn
+_FRESH_START = {"fresh start", "start fresh", "new conversation", "start a new conversation",
+                "new topic", "clear your context"}
+_FRESH_ACK = "Fresh start. What's on your mind?"
+
+# --- memory switch (v2.14) ---
+# quick: only the current conversation. deep: also the recap, plus a search of
+# Hermes's long-term memory (Hindsight) for this exact message (~4s).
+MEMORY_FILE = os.path.join(APP_DIR, "memory_mode.txt")
+MEMORY_MODES = ("quick", "deep")
+RECALL_URL = os.environ.get(
+    "PINECOMM_RECALL_URL", "http://127.0.0.1:9177/v1/default/banks/hermes/memories/recall")
+RECALL_TIMEOUT_S = 7   # then answer without it (Hermes searches too after each turn, which slows this)
+RECALL_MIN_WORDS = 4   # "yes please" is not worth a search
+_MODE_PHRASES = {p: m for m in MEMORY_MODES for p in (
+    m + " memory", m + " mode", m + " memory mode", "switch to " + m, "switch to " + m + " memory",
+    "switch to " + m + " mode", "use " + m + " memory")}
+_MODE_ACKS = {"quick": "Quick memory. Just this chat, faster answers.",
+              "deep": "Deep memory. I'll look back before I answer."}
+
+
+def _load_mode():
+    try:
+        with open(MEMORY_FILE) as f:
+            mode = f.read().strip()
+        return mode if mode in MEMORY_MODES else "deep"
+    except OSError:
+        return "deep"
+
+
+memory_mode = _load_mode()
+
+
+def _set_mode(mode):
+    global memory_mode
+    memory_mode = mode
+    try:
+        with open(MEMORY_FILE, "w") as f:
+            f.write(mode)
+    except OSError as e:
+        print("memory mode not saved: %s" % e, flush=True)
+
+
+def _recall(text):
+    """Long-term memories about this message, as a block for the brain ("" if none).
+    The <memory-context> fence keeps Hermes from saving them again as new memories."""
+    if len(text.split()) < RECALL_MIN_WORDS:
+        return ""
+    t0 = time.monotonic()
+    try:
+        # "low" is sized for PineComm in the bank config (recall_budget_fixed_low=15).
+        body = json.dumps({"query": text[:800], "budget": "low", "max_tokens": 1500,
+                           "types": ["observation"]}).encode()
+        req = urllib.request.Request(RECALL_URL, data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=RECALL_TIMEOUT_S) as resp:
+            found = [" ".join(r["text"].split()) for r in json.load(resp)["results"]]
+    except Exception as e:  # noqa: BLE001 - memory is a bonus, never a reason to fail a turn
+        print("recall skipped after %.1fs: %s" % (time.monotonic() - t0, e), flush=True)
+        return ""
+    print("recall: %d memories in %.1fs" % (len(found), time.monotonic() - t0), flush=True)
+    if not found:
+        return ""
+    return ("\n\n<memory-context>\nFrom your long-term memory, best match first. Some may be "
+            "unrelated or out of date:\n- " + "\n- ".join(found) + "\n</memory-context>")
+
+
+def _load_convo():
+    try:
+        with open(CONVO_FILE) as f:
+            c = json.load(f)
+        if isinstance(c["system"], str) and isinstance(c["messages"], list):
+            return {"system": c["system"], "messages": c["messages"],
+                    "last": float(c["last"]), "fresh_ts": float(c["fresh_ts"]),
+                    "started": float(c.get("started", 0)), "recap": bool(c.get("recap", True))}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"system": "", "messages": [], "last": 0.0, "fresh_ts": 0.0,
+            "started": 0.0, "recap": False}
+
+
+# Only touched by the turn holding the busy slot, so it needs no lock.
+convo = _load_convo()
+
+
+def _save_convo():
+    try:
+        tmp = CONVO_FILE + ".part"
+        with open(tmp, "w") as f:
+            json.dump(convo, f)
+        os.replace(tmp, CONVO_FILE)
+    except OSError as e:
+        print("conversation not saved: %s" % e, flush=True)
+
+
+def _clip(text):
+    text = " ".join(text.split())
+    return text if len(text) <= RECAP_CHARS else text[:RECAP_CHARS].rsplit(" ", 1)[0] + "..."
+
+
+def _recap(now):
+    """The last few answered turns, as prompt text ("" when there are none)."""
+    since = max(now - RECAP_MAX_AGE_S, convo["fresh_ts"])
+    canned = (_DUP_ACK, _FRESH_ACK, *_MODE_ACKS.values())
+    turns = [t for t in replies if since < t["ts"] <= now and t.get("reply")
+             and not t.get("error") and t["reply"] not in canned]
+    return "\n".join("[%s] %s: %s\nYou: %s" % (
+        time.strftime("%a %b %d %H:%M", time.localtime(t["ts"])), USER_NAME,
+        _clip(t["transcript"]), _clip(t.get("spoken") or t["reply"]))
+        for t in turns[-RECAP_TURNS:])
+
+
+def _roll_convo():
+    """Start a new conversation if the current one is over. Switching to deep
+    mid-conversation keeps it and adds the recap (one session change, once)."""
+    now = time.time()
+    deep = memory_mode == "deep"
+    turns = len(convo["messages"]) // 2
+    if turns and turns < CONVO_MAX_TURNS and now - convo["last"] < CONVO_IDLE_S:
+        if convo["recap"] or not deep:
+            return
+        now, messages = convo["started"], convo["messages"]
+    else:
+        messages = []
+    recap = _recap(now) if deep else ""
+    # The start time also keeps two conversations opening with the same words apart.
+    system = SYSTEM_PROMPT + "\nThis conversation started %s." % time.strftime(
+        "%A %Y-%m-%d %H:%M:%S", time.localtime(now))
+    if recap:
+        system += ("\nEarlier radio turns, for background only. " + USER_NAME + " may be on a new topic, "
+                   "and facts like weather or status may be out of date:\n" + recap)
+    convo.update(system=system, messages=messages, started=now, recap=deep)
+    print("conversation %s, recap %d chars" % ("continued" if messages else "started", len(recap)),
+          flush=True)
+
+
+def _fresh_start():
+    convo.update(system="", messages=[], fresh_ts=time.time())
+    _save_convo()
+
+
+# --- duplicate-transmission guard (v2.2, windowed v2.7): a cap
+# on answers to the same message. An identical transcript (normalized text, no
+# photo) gets at most DUP_LIMIT successful brain replies per DUP_WINDOW_S; further
+# repeats get a short canned ack, with no brain call. Very short phrases
+# ("yes", "try again") are normal conversation and never count; neither do
+# failed turns, so retrying during an outage works. ---
+DUP_LIMIT = 3
+DUP_WINDOW_S = 600
+DUP_MIN_WORDS = 4
+_DUP_ACK = ("Same transmission again — that's past three. Say it in different "
+            "words or bring something new and I'm all ears.")
+_dup_lock = threading.Lock()
+_dup_times = {}   # normalized text -> [time of each successful answer]
+
+
+def _norm_text(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", text.lower())).strip()
+
+
+def _dup_hit(text: str) -> int:
+    """How many times this text was answered within the window."""
+    cutoff = time.monotonic() - DUP_WINDOW_S
+    with _dup_lock:
+        for key in list(_dup_times):
+            _dup_times[key] = [t for t in _dup_times[key] if t > cutoff]
+            if not _dup_times[key]:
+                del _dup_times[key]
+        return len(_dup_times.get(_norm_text(text), ()))
+
+
+def _dup_count_up(text: str) -> None:
+    key = _norm_text(text)
+    if len(key.split()) < DUP_MIN_WORDS:
+        return
+    with _dup_lock:
+        _dup_times.setdefault(key, []).append(time.monotonic())
+
+
+# Names Whisper otherwise mangles ("Remy", "Fermi", "Pinecom"). Add more in config.env.
+WHISPER_HOTWORDS = os.environ.get("PINECOMM_HOTWORDS", "Hermie PineComm")
+
+
+def get_model():
+    global whisper_model
+    if whisper_model is None:
+        from faster_whisper import WhisperModel
+        whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
+    return whisper_model
+
+
+def transcribe(raw: bytes, suffix: str) -> str:
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in" + suffix)
+        with open(src, "wb") as f:
+            f.write(raw)
+        # Decode with ffmpeg to raw PCM and hand Whisper a numpy array —
+        # faster-whisper's own file decoder (PyAV) has version-matching pain.
+        pcm = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-i", src,
+             "-f", "s16le", "-ar", "16000", "-ac", "1", "-"],
+            capture_output=True, check=True, timeout=60,
+        ).stdout
+        import numpy as np
+        audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+        segments, _ = get_model().transcribe(audio, vad_filter=True, hotwords=WHISPER_HOTWORDS)
+        return " ".join(s.text for s in segments).strip()
+
+
+def chat_stream(text, image_b64=None, on_tool=None):
+    """Yield reply deltas from the api_server (OpenAI SSE streaming).
+    image_b64: optional base64 JPEG — sent as a vision part so the brain sees it.
+    on_tool: called with the tool name each time the brain starts a tool (hermes.tool.progress).
+    The conversation keeps only a text stub so old turns don't replay megabytes of base64."""
+    _roll_convo()
+    # No "[PineComm]" tag on messages: Hermes searches its memory with this exact
+    # text, and a tag makes every recall come back about PineComm itself.
+    stored = text + (" [photo attached]" if image_b64 else "")
+    messages = ([{"role": "system", "content": convo["system"]}] + convo["messages"]
+                + [{"role": "user", "content": stored}])
+    memories = _recall(text) if memory_mode == "deep" else ""
+    messages[-1]["content"] += memories  # this request only; never kept in the conversation
+    if image_b64:
+        messages[-1] = {"role": "user", "content": [
+            {"type": "text", "text": text + memories},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
+        ]}
+    body = json.dumps({
+        "model": API_MODEL,
+        "messages": messages,
+        "stream": True,
+    }).encode()
+    req = urllib.request.Request(
+        API_BASE + "/v1/chat/completions", data=body, method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + API_KEY,
+        },
+    )
+    reply = ""
+    event_name = ""
+    with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT_S) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line:  # blank line ends an SSE frame
+                event_name = ""
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            if event_name == "hermes.tool.progress":
+                try:
+                    tool = json.loads(line[5:])
+                    if on_tool and tool.get("status") == "running":
+                        on_tool(str(tool.get("tool") or "tool"))
+                except (ValueError, AttributeError):
+                    pass
+                continue
+            if event_name:  # e.g. approval.request, whose "choices" are not answer text
+                print("brain event: %s" % event_name, flush=True)
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                choice = json.loads(payload)["choices"][0]
+                delta = choice.get("delta", {}).get("content")
+            except (KeyError, IndexError, json.JSONDecodeError):
+                continue
+            if delta:
+                reply += delta
+                yield delta
+
+
+def _remember_turn(text, reply, had_photo=False):
+    """Add a finished turn to the conversation. Failed turns go in too: the user's
+    next words are often "try again", and the first message must never change."""
+    convo["messages"] += [
+        {"role": "user", "content": text + (" [photo attached]" if had_photo else "")},
+        {"role": "assistant", "content": reply}]
+    convo["last"] = time.time()
+    _save_convo()
+
+
+# --- background turn jobs: the brain call always finishes (v1.5) ---
+_DONE = object()  # queue sentinel: stream ended (check job.error for failure)
+
+# --- server-truth busy state (v2.1): one slot for the in-flight turn.
+# Survives page reloads/backgrounding — the page polls GET /status for it. ---
+_active_lock = threading.Lock()
+_active = None  # {"started": float, "phase": "decoding"|"thinking"|"responding"}; see _claim_slot
+
+# --- /ask registry (v2.5): async ask — POST/GET /ask returns {"id"} instantly,
+# GET /reply?id=... reports pending/done. Shortcuts can't hold long connections. ---
+_ask_lock = threading.Lock()
+_ASK_JOBS = {}  # id -> TurnJob | CannedJob
+
+# Radio sign-offs (v2.6): these end the Shortcut's conversation loop.
+_SIGN_OFFS = {"over and out", "out", "bye", "goodbye", "good bye", "bye hermie",
+              "goodbye hermie", "radio off", "stop listening", "sign off",
+              "signing off"}
+
+
+# GET /say (v2.9): the whole Shortcut in one call. Hold time stays under what
+# iOS Shortcuts tolerates; slower answers are fetched by saying "answer".
+SAY_WAIT_S = 25
+_SAY_AGAIN = {"answer", "the answer", "whats the answer", "what s the answer",
+              "what is the answer", "read it back"}
+_last_say = None  # latest TurnJob started by /say
+_say_current = None  # the turn /next reports on; None when nothing is pending
+
+# GET /next (v2.11): the Shortcut's Repeat calls this after /say, so Hermie can
+# speak updates while working. The flag file appears on the first /next call;
+# until then /say keeps the old one-answer behaviour.
+SAY_LOOP_FLAG = os.path.join(APP_DIR, "say_loop.flag")
+SAY_FIRST_S = 4      # answers faster than this get no spoken update
+SAY_NEXT_S = 10      # gap between updates
+SAY_REPEATS = 10     # must match the Repeat count in the guide
+SAY_MISSED_S = 600   # how long an undelivered answer is offered again
+SAY_SILENCE = " "    # spoken as nothing; the Repeat runs on after the answer
+_LOOKUP_TOOLS = re.compile(r"search|web|browser|fetch|extract|read|recall|vision", re.I)
+_TASK_TOOLS = re.compile(r"write|patch|edit|send|delegate|cron|create|todo", re.I)
+_FILLERS_LATER = ("Still on it.", "Still checking, one sec.", "Hang tight, still going.",
+                  "Haven't forgotten you, still on it.")
+_COMMON_WORDS = set("a an the is are was be to of in on at it its i you he she him her we they "
+                    "my your me what whats when where who how do does did can could would will "
+                    "please hey hermie just and or for s t m re that this ask tell look up".split())
+
+
+def _same_question(a, b):
+    """Is this a retry of the question whose answer never got through?"""
+    wa, wb = (set(x.split()) - _COMMON_WORDS for x in (a, b))
+    if a == b:
+        return True
+    small = min(len(wa), len(wb))
+    return small >= 3 and len(wa & wb) / small >= 0.75
+
+
+def _wait_job(job, seconds, or_tool=False):
+    end = time.monotonic() + seconds
+    while not job.done and time.monotonic() < end:
+        if or_tool and job.tool:
+            return
+        time.sleep(0.1)
+
+
+def _filler(job):
+    n = job.fillers
+    job.fillers += 1
+    if n:
+        return _FILLERS_LATER[(n - 1) % len(_FILLERS_LATER)]
+    if not job.tool:
+        return "Hold on, let me think."
+    if _TASK_TOOLS.search(job.tool):
+        return "On it, working on that now."
+    if _LOOKUP_TOOLS.search(job.tool):
+        return "Hold on, looking that up."
+    return "Hold on, checking on that."
+
+
+class CannedJob:
+    """An /ask result that needs no brain call: already done, just speakable."""
+    error = None
+    done = True
+
+    def __init__(self, reply, bye=False):
+        self.reply = reply
+        self.bye = bye
+
+
+def _register_ask(job):
+    jid = secrets.token_hex(8)
+    with _ask_lock:
+        _ASK_JOBS[jid] = job
+        while len(_ASK_JOBS) > 50:  # drop oldest; recent ids stay pollable
+            _ASK_JOBS.pop(next(iter(_ASK_JOBS)), None)
+    return jid
+
+
+def _busy_snapshot():
+    with _active_lock:
+        if not _active:
+            return {"busy": False}
+        return {
+            "busy": True,
+            "started": _active["started"],
+            "elapsed": round(time.time() - _active["started"], 1),
+            "phase": _active["phase"],
+        }
+
+
+def _claim_slot(phase):
+    """Atomically take the one turn slot. Returns its state, or None if busy.
+    Whoever claims it must hand it to a TurnJob or call _release_slot."""
+    global _active
+    with _active_lock:
+        if _active is not None:
+            return None
+        _active = {"started": time.time(), "phase": phase}
+        return _active
+
+
+def _release_slot(state):
+    global _active
+    with _active_lock:
+        if _active is state:
+            _active = None
+
+
+class TurnJob:
+    """Consumes chat_stream in its own thread, always to completion.
+    The HTTP handler relays deltas live while the client is attached; if the
+    client vanishes (iOS backgrounding), the job still records the final
+    answer for the page to sync later. Takes over a slot from _claim_slot
+    and always releases it."""
+
+    def __init__(self, state, text, image_b64=None, bye=False):
+        self.id = secrets.token_hex(8)
+        self.text = text
+        self.bye = bye  # tells the Shortcut loop to end after this reply
+        self.image_b64 = image_b64
+        self.reply = ""
+        self.error = None
+        self.done = False
+        self.deltas = queue.Queue()
+        self._ack_lock = threading.Lock()
+        self._acked = False
+        self.started = time.time()
+        self.tool = ""          # latest tool the brain started
+        self.delivered = False  # /say and /next: did the phone get the answer?
+        self.fillers = self.nexts = 0
+        self._tool_marks = []  # len(self.reply) each time a tool started
+        self._state = state
+        state["phase"] = "thinking"
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            self._answer()
+        except Exception as e:  # noqa: BLE001
+            self.error = self.error or str(e) or type(e).__name__
+            traceback.print_exc()
+        finally:
+            # Always free the channel and wake the relay, whatever happened.
+            _release_slot(self._state)
+            self.done = True  # /reply polls this
+            self.deltas.put(_DONE)
+
+    def _on_tool(self, name):
+        self.tool = name
+        self._tool_marks.append(len(self.reply))
+        self._ack()
+
+    def spoken(self):
+        """The reply without work notes: the last non-empty text between tool
+        calls ("Using weather-forecast..." comes before a tool, the answer after)."""
+        cuts = [0] + self._tool_marks + [len(self.reply)]
+        parts = [self.reply[a:b].strip() for a, b in zip(cuts, cuts[1:])]
+        return next((p for p in reversed(parts) if p), "")
+
+    def _ack(self):
+        """Tell the page "on it", once, and only while there is no answer yet."""
+        with self._ack_lock:
+            if self._acked or self.reply or self.done:
+                return
+            self._acked = True
+            self.deltas.put(("ack", ACK_TEXT))
+
+    def _answer(self):
+        # v2.2: identical repeat past DUP_LIMIT gets the canned ack, not a
+        # brain call (conversation untouched — the brain never sees the spam).
+        if not self.image_b64 and _dup_hit(self.text) >= DUP_LIMIT:
+            self._state["phase"] = "responding"
+            self.reply = _DUP_ACK
+            self.deltas.put(self.reply)
+            _record_reply(self.text, self.reply, self.id)
+            return
+        norm = _norm_text(self.text)
+        if not self.image_b64 and (norm in _FRESH_START or norm in _MODE_PHRASES):
+            if norm in _FRESH_START:
+                _fresh_start()
+                self.reply = _FRESH_ACK
+            else:
+                _set_mode(_MODE_PHRASES[norm])
+                self.reply = _MODE_ACKS[memory_mode]
+            self._state["phase"] = "responding"
+            self.deltas.put(self.reply)
+            _record_reply(self.text, self.reply, self.id)
+            return
+        ack_timer = threading.Timer(ACK_AFTER_S, self._ack)
+        ack_timer.daemon = True
+        ack_timer.start()
+        try:
+            for delta in chat_stream(self.text, image_b64=self.image_b64, on_tool=self._on_tool):
+                if not self.reply:  # first token: brain started answering
+                    self._state["phase"] = "responding"
+                with self._ack_lock:  # an ack can never land after the answer starts
+                    self.reply += delta
+                    self.deltas.put(delta)
+            if not self.reply:
+                raise RuntimeError("empty reply")
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e) or type(e).__name__
+            print("turn %s failed:" % self.id, flush=True)
+            traceback.print_exc()
+            _remember_turn(self.text, (self.reply + " [cut off]") if self.reply
+                           else "[no answer got through]", bool(self.image_b64))
+            if self.reply:
+                _record_reply(self.text, self.reply + " ⌁ (cut off)", self.id,
+                              error=self.error, partial=True)
+            else:
+                _record_reply(self.text, "⌁ brain didn't answer: %s" % self.error,
+                              self.id, error=self.error)
+            return
+        finally:
+            ack_timer.cancel()
+        _remember_turn(self.text, self.reply, bool(self.image_b64))
+        spoken = self.spoken()  # without work notes, for the next recap
+        _record_reply(self.text, self.reply, self.id,
+                      **({"spoken": spoken} if spoken != self.reply.strip() else {}))
+        _dup_count_up(self.text)
+
+
+def load_token() -> str:
+    if not os.path.exists(TOKEN_FILE):
+        with open(TOKEN_FILE, "w") as f:
+            f.write(secrets.token_hex(16))
+    with open(TOKEN_FILE) as f:
+        return f.read().strip()
+
+
+TOKEN = load_token()
+
+with open(HTML_FILE) as f:
+    HTML_TEMPLATE = f.read()
+PAGE = HTML_TEMPLATE.replace("__TOKEN__", TOKEN).encode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        line = re.sub(r"token=[^&\s\"]+", "token=***", fmt % args)
+        print("[%s] %s" % (time.strftime("%H:%M:%S"), line), flush=True)
+
+    def _send(self, code, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, path):
+        try:
+            size = os.path.getsize(path)
+            ext = os.path.splitext(path)[1].lower()
+            self.send_response(200)
+            self.send_header("Content-Type", EXT_CONTENT_TYPES.get(ext, "application/octet-stream"))
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "max-age=604800")
+            self.end_headers()
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, self.wfile, 64 * 1024)
+        except OSError:
+            self._send(404, b"not found", "text/plain")
+
+    def _ask_start(self, text):
+        """Shared by GET/POST /ask: validate, start a TurnJob, return {"id"}
+        immediately. The job runs to completion in its own thread; GET
+        /reply?id=... reports pending/done. A failed brain call still ends
+        as status done with a short spoken error as the reply."""
+        text = (text or "").strip()
+        norm = _norm_text(text)
+        # Busy/empty keep their error codes but also carry an id whose reply is
+        # speakable, so the Shortcut always has something to say (v2.6).
+        if not text:
+            jid = _register_ask(CannedJob("I didn't hear anything. Radio off.", bye=True))
+            self._send(400, json.dumps({"error": "empty text", "id": jid}).encode(), "application/json")
+            return
+        if norm in _SIGN_OFFS:
+            jid = _register_ask(CannedJob("Over and out.", bye=True))
+            self._send(200, json.dumps({"id": jid}).encode(), "application/json")
+            return
+        slot = _claim_slot("thinking")
+        if slot is None:
+            self._busy_reject(_register_ask(CannedJob(
+                "Channel's busy, I'm still on the last one. Give me a moment and try again.")))
+            return
+        try:
+            job = TurnJob(slot, text, bye=norm.endswith("over and out"))
+        except Exception:
+            _release_slot(slot)
+            raise
+        jid = _register_ask(job)
+        self._send(200, json.dumps({"id": jid}).encode(), "application/json")
+
+    def _say(self, text):
+        """One Shortcut turn. Returns (plain speakable text, job answered or None)."""
+        global _last_say, _say_current
+        text = (text or "").strip()
+        norm = _norm_text(text)
+        _say_current = None  # /next only ever talks about this run's turn
+        prev = _last_say
+        missed = (prev is not None and not prev.delivered
+                  and time.time() - prev.started < SAY_MISSED_S)
+        prefix = ""
+        if norm in _SIGN_OFFS:
+            return "Over and out.", None
+        if norm in _SAY_AGAIN:
+            if prev is None:
+                return "I don't have an answer waiting.", None
+            job = prev
+        elif missed and (not norm or _same_question(norm, _norm_text(prev.text))):
+            job, prefix = prev, "We got cut off. "
+        elif not norm:
+            return "I didn't hear anything. Try again.", None
+        elif len(text.split()) == 1:
+            # iOS cuts an unencoded URL at the first space, so a lone word is
+            # probably a chopped sentence. Never let the brain act on it.
+            return ("I only got one word: %s. If you said more, the shortcut is missing "
+                    "its URL Encode step. Check step 5 in the guide." % text), None
+        else:
+            slot = _claim_slot("thinking")
+            if slot is None:
+                return "I'm still on the last one. Give me a minute, then try again.", None
+            try:
+                job = TurnJob(slot, text)
+            except Exception:
+                _release_slot(slot)
+                raise
+            _last_say = job
+        job.nexts = 0
+        _say_current = job
+        if os.path.exists(SAY_LOOP_FLAG):
+            # The Shortcut polls /next: answer fast or say what's happening.
+            _wait_job(job, SAY_FIRST_S, or_tool=True)
+            if not job.done:
+                return _filler(job), None
+        else:
+            _wait_job(job, SAY_WAIT_S)
+            if not job.done:
+                return "On it. This one needs more time. Run me again in a minute and say: answer.", None
+        return prefix + (job.spoken() or "Hermie didn't answer. Try again."), job
+
+    def _next(self):
+        """Follow-up inside the Shortcut's Repeat: the answer, a spoken update,
+        or silence once there is nothing left to say."""
+        job = _say_current
+        if job is None or job.delivered:
+            return SAY_SILENCE, None
+        job.nexts += 1
+        # The last repeat holds on longer: it is the final chance to speak the answer.
+        _wait_job(job, SAY_WAIT_S if job.nexts >= SAY_REPEATS else SAY_NEXT_S)
+        if job.done:
+            return job.spoken() or "Hermie didn't answer. Try again.", job
+        if job.nexts >= SAY_REPEATS:
+            return "This one's taking a while. Run me again later and say: answer.", None
+        return _filler(job), None
+
+    def _send_spoken(self, text, job):
+        """Mark an answer delivered only if the phone was still there to get it."""
+        try:
+            self._send(200, text.encode(), "text/plain; charset=utf-8")
+        except OSError:
+            self.close_connection = True
+            print("phone hung up early%s" % (", answer kept for the next run" if job else ""), flush=True)
+            return
+        if job is not None:
+            job.delivered = True
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(PAGE)))
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.end_headers()
+            self.wfile.write(PAGE)
+        elif self.path in ("/shortcut-guide.html", "/guide"):
+            # Static serve of the Shortcuts build guide (read per-request so
+            # edits go live without a restart). Tailnet-only, like the app.
+            try:
+                with open(os.path.join(APP_DIR, "shortcut-guide.html"), "rb") as f:
+                    guide = f.read().replace(b"__TOKEN__", TOKEN.encode())
+                # Links use the address this page was opened at.
+                host = html.escape(self.headers.get("Host") or "", quote=True)
+                scheme = "http" if host.startswith(("127.0.0.1", "localhost")) else "https"
+                guide = guide.replace(b"__BASE_URL__", ("%s://%s" % (scheme, host)).encode())
+            except OSError:
+                self._send(404, b'{"error":"guide missing"}', "application/json")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(guide)))
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.end_headers()
+            self.wfile.write(guide)
+        elif self.path == "/health":
+            self._send(200, b'{"ok":true}', "application/json")
+        elif urllib.parse.urlparse(self.path).path == "/say":
+            # GET /say?token=...&text=... (v2.9): text comes LAST so the
+            # Shortcut is "paste this link, add the pill at the end".
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if qs.get("token", [""])[0] != TOKEN:
+                self._send(403, b"The link is wrong. Copy it again from the guide.", "text/plain; charset=utf-8")
+                return
+            self._send_spoken(*self._say(qs.get("text", [""])[0]))
+        elif urllib.parse.urlparse(self.path).path == "/next":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if qs.get("token", [""])[0] != TOKEN:
+                self._send(403, b"The second link is wrong. Copy it again from the guide.", "text/plain; charset=utf-8")
+                return
+            if not os.path.exists(SAY_LOOP_FLAG):
+                open(SAY_LOOP_FLAG, "w").close()
+            self._send_spoken(*self._next())
+        elif self.path.startswith("/ask"):
+            # GET /ask?text=...&token=... (v2.5): Shortcuts kept flipping the
+            # Method to GET, so accept a GET variant too — same async {"id"}.
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            token = qs.get("token", [self.headers.get("X-Pinecomm-Token", "")])[0]
+            if token != TOKEN:
+                self._send(403, b'{"error":"bad token"}', "application/json")
+                return
+            self._ask_start(qs.get("text", [""])[0])
+        elif self.path.startswith("/reply"):
+            # GET /reply?id=...&token=... (v2.5): poll an /ask job.
+            # -> {"status":"pending"} or {"status":"done","reply": "..."}
+            # A failed brain call arrives as done with a short spoken error.
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            token = qs.get("token", [self.headers.get("X-Pinecomm-Token", "")])[0]
+            if token != TOKEN:
+                self._send(403, b'{"error":"bad token"}', "application/json")
+                return
+            jid = qs.get("id", [""])[0]
+            with _ask_lock:
+                job = _ASK_JOBS.get(jid)
+            if job is None:
+                self._send(404, json.dumps({
+                    "error": "unknown id", "bye": "yes",
+                    "reply": "Your message didn't reach me. Check the URL Encode step in the shortcut.",
+                }).encode(), "application/json")
+                return
+            # Long-poll: wait=NN (max 30s) holds the connection until done or
+            # timeout — lets a flat 7-action Shortcut skip loops and Ifs.
+            try:
+                wait_s = min(30.0, max(0.0, float(qs.get("wait", ["0"])[0])))
+            except ValueError:
+                wait_s = 0.0
+            deadline = time.time() + wait_s
+            while not job.done and time.time() < deadline:
+                time.sleep(0.5)
+            if not job.done:
+                self._send(200, json.dumps({
+                    "status": "pending",
+                    "reply": "Still working on it. The answer will be in the PineComm app.",
+                }).encode(), "application/json")
+                return
+            reply = job.reply if job.reply else "brain didn't answer — try again"
+            out = {"status": "done", "reply": reply}
+            if job.bye:  # key only present when the loop should end
+                out["bye"] = "yes"
+            self._send(200, json.dumps(out).encode(), "application/json")
+        elif self.path == "/manifest.json":
+            # Web app manifest (v2.3): gives iOS a real identity for the web
+            # app — name, unique id, icons — so Siri/Spotlight can find it and
+            # sibling Pine web apps on this host stay distinguishable.
+            manifest = {
+                "id": "/pinecomm/",
+                "name": "PineComm",
+                "short_name": "PineComm",
+                "start_url": "/",
+                "scope": "/",
+                "display": "standalone",
+                "background_color": "#12251a",
+                "theme_color": "#12251a",
+                "icons": [
+                    {"src": "/icon.png", "sizes": "180x180", "type": "image/png"},
+                    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+                ],
+            }
+            self.send_response(200)
+            self.send_header("Content-Type", "application/manifest+json")
+            self.send_header("Content-Length", str(len(json.dumps(manifest))))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(json.dumps(manifest).encode())
+        elif self.path == "/icon-192.png":
+            self._send_file(os.path.join(APP_DIR, "icon-192.png"))
+        elif self.path == "/icon-512.png":
+            self._send_file(os.path.join(APP_DIR, "icon-512.png"))
+        elif self.path == "/icon.png":
+            # PWA home-screen icon (iOS apple-touch-icon); lives in APP_DIR,
+            # NOT media/ — the 30-day prune would delete it there.
+            self._send_file(os.path.join(APP_DIR, "icon-180.png"))
+        elif self.path == "/favicon.png":
+            self._send_file(os.path.join(APP_DIR, "favicon-64.png"))
+        elif self.path.startswith("/media/"):
+            # basename() blocks any traversal attempt via ../
+            name = os.path.basename(urllib.parse.unquote(self.path[len("/media/"):]))
+            fp = os.path.join(MEDIA_DIR, name)
+            if name and os.path.isfile(fp):
+                self._send_file(fp)
+            else:
+                self._send(404, b"not found", "text/plain")
+        elif self.path == "/status":
+            # Server-truth busy indicator (v2.1): is a turn in flight right now?
+            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+                self._send(403, b'{"error":"bad token"}', "application/json")
+                return
+            self._send(200, json.dumps({**_busy_snapshot(), "memory": memory_mode}).encode(), "application/json")
+        elif self.path.startswith("/replies"):
+            # Finished-turn sync for pages that were suspended mid-answer (v1.5).
+            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+                self._send(403, b'{"error":"bad token"}', "application/json")
+                return
+            try:
+                since = float(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("since", ["0"])[0])
+            except ValueError:
+                since = 0.0
+            items = [r for r in replies if r["ts"] > since]
+            self._send(200, json.dumps({"items": items}).encode(), "application/json")
+        else:
+            self._send(404, b"not found", "text/plain")
+
+    def _check_token(self):
+        """Drain the body (keep-alive safety), then verify the token."""
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        if self.headers.get("X-Pinecomm-Token") != TOKEN:
+            self._send(403, b'{"error":"bad token"}', "application/json")
+            return None
+        if not raw:
+            self._send(400, b'{"error":"empty body"}', "application/json")
+            return None
+        return raw
+
+    def _busy_reject(self, ask_id=None):
+        """409 when _claim_slot said busy (before transcription, so a
+        rejected press costs nothing). Body carries the busy snapshot."""
+        snap = _busy_snapshot()
+        if ask_id:
+            snap["id"] = ask_id
+        snap["error"] = "channel busy — hermie is already answering"
+        self._send(409, json.dumps(snap).encode(), "application/json")
+
+    def do_POST(self):
+        if self.path == "/push":
+            ctype = self.headers.get("Content-Type", "")
+            suffix = ".mp4" if "mp4" in ctype else (".ogg" if "ogg" in ctype else (".webm" if "webm" in ctype else ".bin"))
+            raw = self._check_token()
+            if raw is None:
+                return
+            # Claim before transcribing (v2.7): a second press during the
+            # decode gets its 409 instead of starting a second turn.
+            slot = _claim_slot("decoding")
+            if slot is None:
+                self._busy_reject()
+                return
+            job = None
+            try:
+                try:
+                    text = transcribe(raw, suffix)
+                except Exception as e:  # noqa: BLE001
+                    print("transcribe failed:", flush=True)
+                    traceback.print_exc()
+                    _record_reply("(voice message)", "⌁ couldn't make out that recording — send it again",
+                                  error="transcribe failed: %s" % e)
+                    self._send(500, json.dumps({"error": "transcribe failed: %s" % e}).encode(), "application/json")
+                    return
+                media_note, image_b64 = self._media_headers()
+                text = (text + media_note).strip()
+                if not text:
+                    self._send(200, json.dumps({"transcript": "", "reply": "Didn't catch that — try again."}).encode(), "application/json")
+                    return
+                job = TurnJob(slot, text, image_b64=image_b64)
+            finally:
+                if job is None:
+                    _release_slot(slot)
+            self._relay(job)
+        elif self.path == "/text":
+            # Plain-text push (used after media uploads so Hermie knows a
+            # photo/video arrived). Same streamed-reply flow, no transcription.
+            raw = self._check_token()
+            if raw is None:
+                return
+            slot = _claim_slot("thinking")
+            if slot is None:
+                self._busy_reject()
+                return
+            job = None
+            try:
+                note = raw.decode("utf-8", "replace").strip()
+                media_note, image_b64 = self._media_headers()
+                text = (note + media_note).strip()
+                if not text:
+                    self._send(200, b'{"reply":"empty note"}', "application/json")
+                    return
+                job = TurnJob(slot, text, image_b64=image_b64)
+            finally:
+                if job is None:
+                    _release_slot(slot)
+            self._relay(job)
+        elif self.path == "/ask":
+            # POST /ask (v2.5): accepts {"text": ...}, returns {"id"} instantly —
+            # the turn runs in a TurnJob in the background; poll GET /reply?id=.
+            raw = self._check_token()
+            if raw is None:
+                return
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+                text = (payload.get("text") if isinstance(payload, dict) else str(payload)).strip()
+            except json.JSONDecodeError:
+                text = raw.decode("utf-8", "replace").strip()
+            self._ask_start(text)
+        elif self.path == "/memory":
+            raw = self._check_token()
+            if raw is None:
+                return
+            mode = raw.decode("utf-8", "replace").strip()
+            if mode not in MEMORY_MODES:
+                self._send(400, b'{"error":"use quick or deep"}', "application/json")
+                return
+            _set_mode(mode)
+            self._send(200, json.dumps({"memory": mode}).encode(), "application/json")
+        elif self.path == "/media":
+            self._handle_media_upload()
+        elif self.path == "/speak":
+            self._handle_speak()
+        else:
+            self._send(404, b"not found", "text/plain")
+
+    def _handle_media_upload(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if self.headers.get("X-Pinecomm-Token") != TOKEN:
+            self.close_connection = True
+            self._send(403, b'{"error":"bad token"}', "application/json")
+            return
+        if not length:
+            self._send(400, b'{"error":"empty body"}', "application/json")
+            return
+        if length > MAX_MEDIA_BYTES:
+            self.close_connection = True  # don't drain 500 MB just to keep alive
+            self._send(413, b'{"error":"too big"}', "application/json")
+            return
+        ctype = (self.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
+        ext, kind = MEDIA_TYPES.get(ctype, (".bin", "file"))
+        tmp = os.path.join(MEDIA_DIR, ".upload.tmp")
+        try:
+            remaining = length
+            with open(tmp, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        raise OSError("client disconnected mid-upload")
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            # iPhone photo-library HEICs: convert to JPEG so every viewer
+            # (and Hermie's vision tooling) can read them; keep raw if it fails.
+            if ext == ".heic":
+                jpg = tmp + ".jpg"
+                try:
+                    subprocess.run(
+                        ["ffmpeg", "-loglevel", "error", "-y", "-i", tmp,
+                         "-frames:v", "1", "-q:v", "2", jpg],
+                        capture_output=True, check=True, timeout=60,
+                    )
+                    if os.path.getsize(jpg) > 0:
+                        os.remove(tmp)
+                        tmp, ext, kind = jpg, ".jpg", "image"
+                except Exception:  # noqa: BLE001
+                    pass
+            name = "m" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3) + ext
+            final = os.path.join(MEDIA_DIR, name)
+            os.replace(tmp, final)
+        except Exception as e:  # noqa: BLE001
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            self._send(500, json.dumps({"error": "upload failed: %s" % e}).encode(), "application/json")
+            return
+        self._send(200, json.dumps({"url": "/media/" + name, "path": final, "kind": kind}).encode(), "application/json")
+
+    def _handle_speak(self):
+        """POST /speak {"text": ...} -> mp3 bytes (audio/mpeg), cached in media/."""
+        raw = self._check_token()
+        if raw is None:
+            return
+        try:
+            text = json.loads(raw.decode("utf-8")).get("text", "").strip()
+        except Exception:  # noqa: BLE001
+            self._send(400, b'{"error":"bad json"}', "application/json")
+            return
+        if not text:
+            self._send(400, b'{"error":"empty text"}', "application/json")
+            return
+        text = text[:TTS_MAX_CHARS]
+        key = hashlib.sha256((TTS_VOICE + "|" + text).encode("utf-8")).hexdigest()[:24]
+        final = os.path.join(MEDIA_DIR, "tts_%s.mp3" % key)
+        if not os.path.isfile(final) or os.path.getsize(final) == 0:
+            # Unique name: two requests for the same text must not share a file.
+            tmp = "%s.%s.part" % (final, secrets.token_hex(4))
+            try:
+                asyncio.run(_tts_synthesize(text, tmp))
+                if os.path.getsize(tmp) == 0:
+                    raise RuntimeError("edge-tts produced an empty file")
+                os.replace(tmp, final)
+            except Exception as e:  # noqa: BLE001
+                print("tts failed:", flush=True)
+                traceback.print_exc()
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                self._send(500, json.dumps({"error": "tts failed: %s" % e}).encode(), "application/json")
+                return
+        with open(final, "rb") as f:
+            data = f.read()
+        self._send(200, data, "audio/mpeg")
+
+    def _media_headers(self):
+        """Resolve X-Media-Url/X-Media-Kind headers (set after /media upload).
+        Returns (media_text, image_b64). Images also become vision parts."""
+        url = self.headers.get("X-Media-Url", "")
+        kind = self.headers.get("X-Media-Kind", "file")
+        if not url:
+            return "", None
+        name = os.path.basename(urllib.parse.unquote(url[len("/media/"):]))
+        path = os.path.join(MEDIA_DIR, name)
+        if not name or not os.path.isfile(path):
+            return "\n[an attachment was referenced but is missing on disk]", None
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        if kind == "image":
+            # Downscale for vision + store a stable base64 part
+            small = path + ".vision.jpg"
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-loglevel", "error", "-y", "-i", path,
+                     "-vf", "scale='min(1280,iw)':-2", "-q:v", "5", small],
+                    capture_output=True, check=True, timeout=60,
+                )
+                vision_src = small
+            except Exception:  # noqa: BLE001
+                vision_src = path
+            try:
+                with open(vision_src, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+            except OSError:
+                return "\n[photo attachment failed to load]", None
+            note = "\n[%s attached a photo: %s on disk, %s — it is included in this message]" % (USER_NAME, path, name)
+            return note, b64
+        label = "video" if kind == "video" else "file"
+        note = ("\n[%s attached a %s: %s — saved on disk at %s "
+                "(%.1f MB, served at http://127.0.0.1:%d%s). "
+                "You can act on it directly with your tools (ffprobe, read, move, etc.).]" % (
+                    USER_NAME, label, name, path, size_mb, BIND_PORT, url))
+        return note, None
+
+    def _relay(self, job):
+        """Stream the brain's answer as SSE: transcript-less for /text, else
+        transcript event first, then live deltas. The brain call runs in a
+        TurnJob that always completes — if the client disconnects mid-stream
+        (iOS backgrounding), the job keeps going and records the reply for
+        the page's /replies sync."""
+        # Connection: close lets the client read until EOF (no Content-Length).
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def event(obj):
+                self.wfile.write(("data: %s\n\n" % json.dumps(obj)).encode())
+                self.wfile.flush()
+
+            event({"type": "transcript", "transcript": job.text, "id": job.id})
+            client_gone = False
+            last_sent = time.monotonic()
+            while True:
+                try:
+                    item = job.deltas.get(timeout=1.0)
+                except queue.Empty:
+                    # Brain still thinking (first token can take many seconds) —
+                    # keep the SSE stream open; do NOT let Empty kill the relay.
+                    if not client_gone and time.monotonic() - last_sent >= PING_EVERY_S:
+                        try:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            last_sent = time.monotonic()
+                        except OSError:
+                            client_gone = True
+                    continue
+                if item is _DONE:
+                    break
+                if client_gone:
+                    continue
+                try:
+                    if isinstance(item, tuple):
+                        event({"type": item[0], "text": item[1]})
+                    else:
+                        event({"type": "delta", "text": item})
+                    last_sent = time.monotonic()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_gone = True
+            if not client_gone:
+                if job.error:
+                    event({"type": "error", "error": "brain didn't answer: %s" % job.error})
+                else:
+                    event({"type": "done", "spoken": job.spoken()})
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        # job thread finishes the brain call and records the reply either way
+
+
+if __name__ == "__main__":
+    print("PineComm listening on %s:%d (tailnet-only via tailscale serve)" % (BIND_HOST, BIND_PORT), flush=True)
+    ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler).serve_forever()

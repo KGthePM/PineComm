@@ -1,0 +1,13 @@
+# Assumes the repo is at ~/PineComm. Copy to ~/.config/systemd/user/pinecomm.service
+[Unit]
+Description=PineComm walkie-talkie
+
+[Service]
+WorkingDirectory=%h/PineComm
+ExecStart=%h/PineComm/.venv/bin/python server.py
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

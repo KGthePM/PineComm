@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>PineComm Shortcut — Build Guide</title>
+<style>
+  :root{
+    --bg:#0e1613;
+    --panel:#17211b;
+    --amber:#ffd97e;
+    --green:#7ee2a0;
+    --dim:#8fa598;
+    --red:#ff6b6b;
+    --mono:ui-monospace,"SF Mono",Menlo,monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg);
+    color:var(--green);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    font-size:18px;
+    line-height:1.6;
+    padding:env(safe-area-inset-top) 16px calc(3rem + env(safe-area-inset-bottom));
+    max-width:480px;
+    margin:0 auto;
+  }
+  h1{
+    color:var(--amber);
+    font-size:2rem;
+    line-height:1.2;
+    margin:2rem 0 .5rem;
+    letter-spacing:.02em;
+  }
+  h2{
+    color:var(--amber);
+    font-size:1.5rem;
+    margin:2.5rem 0 1rem;
+  }
+  h3{color:var(--green);font-size:1.15rem;margin:1.2rem 0 .4rem}
+  p{margin:.8rem 0}
+  .sub{color:var(--dim);font-size:1rem;margin-bottom:2rem}
+  .panel{
+    background:var(--panel);
+    border-radius:16px;
+    padding:1.25rem 1.25rem;
+    margin:1rem 0;
+  }
+  .flow{color:var(--amber);font-weight:600}
+  em{color:var(--amber);font-style:normal;font-weight:600}
+  .warn{
+    border:2px solid var(--red);
+    border-radius:16px;
+    padding:1.25rem;
+    margin:1.5rem 0;
+    color:var(--red);
+    font-weight:600;
+  }
+  .warn .wm{font-size:1.25rem;text-transform:uppercase;letter-spacing:.05em;margin-bottom:.6rem}
+  /* progress */
+  .progress{
+    position:sticky;
+    top:0;
+    z-index:10;
+    background:var(--bg);
+    padding:1rem 0 .75rem;
+    border-bottom:1px solid #22302a;
+  }
+  .plabel{font-size:1.1rem;color:var(--amber);font-weight:700;margin-bottom:.5rem}
+  .bar{height:10px;background:#22302a;border-radius:5px;overflow:hidden}
+  .fill{height:100%;width:0%;background:var(--amber);border-radius:5px;transition:width .35s ease}
+  /* cards */
+  .card{
+    background:var(--panel);
+    border-radius:20px;
+    padding:1.5rem 1.25rem;
+    margin:2rem 0;
+    border:1px solid #22302a;
+  }
+  .card.done{border-color:var(--green);opacity:.75}
+  .stepnum{
+    display:inline-block;
+    background:var(--amber);
+    color:#1a1408;
+    font-size:1.6rem;
+    font-weight:800;
+    width:2.6rem;height:2.6rem;
+    line-height:2.6rem;
+    text-align:center;
+    border-radius:50%;
+    margin-bottom:.6rem;
+  }
+  .card.done .stepnum{background:var(--green)}
+  .steptitle{color:var(--amber);font-size:1.4rem;font-weight:700;margin:.3rem 0 .8rem}
+  .card ol{margin:.8rem 0 .8rem 1.3rem}
+  .card ol li{margin:.6rem 0}
+  .copy{
+    display:block;
+    width:100%;
+    text-align:left;
+    background:#0a100d;
+    border:1px solid #2a3a30;
+    border-radius:12px;
+    color:#c9ead6;
+    font-family:var(--mono);
+    font-size:.85rem;
+    padding:1rem;
+    margin:.8rem 0;
+    word-break:break-all;
+    white-space:pre-wrap;
+    cursor:pointer;
+  }
+  .copy:active{border-color:var(--amber)}
+  .copied{color:var(--amber);font-weight:700;font-size:1rem;margin-top:.3rem;display:none}
+  .pill{
+    background:#223028;
+    border-radius:8px;
+    padding:.1rem .5rem;
+    font-family:var(--mono);
+    font-size:.9em;
+    color:#c9ead6;
+    white-space:nowrap;
+  }
+  .donebtn{
+    display:block;
+    width:100%;
+    background:var(--amber);
+    color:#1a1408;
+    border:none;
+    border-radius:14px;
+    font-size:1.3rem;
+    font-weight:800;
+    padding:1rem;
+    margin-top:1.2rem;
+    cursor:pointer;
+    font-family:inherit;
+  }
+  .card.done .donebtn{background:#2a3a30;color:var(--green)}
+  .reset{
+    background:none;border:none;color:var(--dim);
+    text-decoration:underline;font-size:.95rem;
+    cursor:pointer;font-family:inherit;padding:.4rem 0;
+  }
+  .checkmark{color:var(--green);font-weight:800}
+  .totop{
+    display:inline-block;
+    margin-top:2rem;
+    color:var(--amber);
+    font-weight:700;
+    text-decoration:none;
+    border:1px solid var(--amber);
+    border-radius:12px;
+    padding:.6rem 1.2rem;
+  }
+  .sc{font-size:1rem;line-height:1.45}
+  .a{background:#2b2d2c;color:#fff;border-radius:14px;padding:.7rem .9rem;margin:.5rem 0}
+  .a b{color:#6db1ff;font-weight:500;overflow-wrap:anywhere}
+  .a.new{box-shadow:inset 4px 0 0 var(--amber)}
+  .in{margin-left:1.1rem}
+  /* mock-ups of Shortcuts blocks */
+  .see{color:var(--dim);font-size:.95rem;margin:1.1rem 0 .4rem}
+  .blk{background:#2c2c2e;border-radius:18px;padding:.8rem 1rem;color:#fff;font-size:1rem;line-height:1.7;margin:.4rem 0;overflow-wrap:anywhere}
+  .blk b{color:#4a9bff;font-weight:500}
+  .blk .v{background:#27394a;color:#4a9bff;border-radius:7px;padding:.1rem .45rem;white-space:nowrap}
+  .type{font-family:var(--mono);background:#0a100d;border:1px solid #2a3a30;border-radius:7px;padding:.1rem .5rem;color:#fff;white-space:nowrap}
+  .if{color:var(--dim);font-size:1rem}
+</style>
+</head>
+<body>
+<h1>Talk to Hermie with Siri</h1>
+<p class="sub">Already made it? <a href="#updates" style="color:var(--amber)">Jump to the new steps (8 to 12)</a>. Starting fresh? Begin at step 1.</p>
+<div class="panel"><p>After step 7:</p>
+<div class="blk">🎤 Dictate text</div><div class="blk">🔗 <b>Encode</b> <span class="v">Dictated Text</span></div><div class="blk">⬇️ Get contents of <b>https://…&amp;text=</b><span class="v">URL Encoded Text</span></div><div class="blk">🔊 Speak <span class="v">Contents of URL</span></div></div>
+<div class="progress"><div class="plabel" id="plabel"></div><div class="bar"><div class="fill" id="fill"></div></div></div>
+<div class="card" data-step="1">
+  <span class="stepnum">1</span>
+  <div class="steptitle">Rename the old one</div>
+  <ol><li>Open the <strong>Shortcuts</strong> app.</li><li>Press and hold your old <strong>Hermie</strong> shortcut.</li><li>Tap <strong>Rename</strong>.</li><li>Type <span class="type">Old one</span> and tap <strong>Done</strong>.</li></ol><p class="if">This keeps a backup and frees up the name for Siri.</p>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="2">
+  <span class="stepnum">2</span>
+  <div class="steptitle">Make a new one called Hermie</div>
+  <ol><li>Tap <strong>+</strong> at the top right.</li><li>Tap the name at the top of the screen, then <strong>Rename</strong>.</li><li>Type <span class="type">Hermie</span> and tap <strong>Done</strong>.</li></ol><p class="see">You should now see an empty shortcut with <em>Search Actions</em> at the bottom.</p>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="3">
+  <span class="stepnum">3</span>
+  <div class="steptitle">Add the microphone</div>
+  <ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">dictate</span></li><li>Tap <strong>Dictate Text</strong>.</li></ol><p class="see">You should now see:</p><div class="blk">🎤 Dictate text</div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="4">
+  <span class="stepnum">4</span>
+  <div class="steptitle">Add URL Encode</div>
+  <ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">url encode</span></li><li>Tap <strong>URL Encode</strong>.</li></ol><p class="see">You should now see:</p><div class="blk">🎤 Dictate text</div><div class="blk">🔗 <b>Encode</b> <span class="v">Dictated Text</span></div><p class="if">If the blue part doesn’t say <em>Dictated Text</em>: tap it and choose <em>Dictated Text</em>.</p>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="5">
+  <span class="stepnum">5</span>
+  <div class="steptitle">Paste the link</div>
+  <p><strong>First, tap this box to copy it:</strong></p><button class="copy" data-copy="__BASE_URL__/say?token=__TOKEN__&amp;text=">__BASE_URL__/say?token=__TOKEN__&amp;text=</button>
+<span class="copied">Copied!</span><p>Now go back to Shortcuts:</p><ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">get contents of url</span></li><li>Tap <strong>Get Contents of URL</strong>.</li><li>Tap the blue part after <em>Get contents of</em>. If there’s already something in it, delete it so it’s empty.</li><li>Press and hold in the empty spot, then tap <strong>Paste</strong>.</li><li><strong>Don’t add a space.</strong> With the cursor still at the very end, tap <strong>URL Encoded Text</strong> in the row just above the keyboard.</li><li>Tap <strong>Done</strong>.</li></ol><p class="see">You should now see:</p><div class="blk">⬇️ Get contents of <b>__BASE_URL__/say?token=…&amp;text=</b><span class="v">URL Encoded Text</span></div><p class="if">Can’t see <em>URL Encoded Text</em> above the keyboard? Tap <em>Select Variable</em> there, then tap the words <em>URL Encoded Text</em> under the URL Encode action.</p><div class="warn">The last pill must say URL Encoded Text, not Dictated Text. That mix-up is what broke the old one.</div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="6">
+  <span class="stepnum">6</span>
+  <div class="steptitle">Make it talk</div>
+  <ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">speak</span></li><li>Tap <strong>Speak Text</strong>.</li></ol><p class="see">You should now see:</p><div class="blk">🔊 Speak <span class="v">Contents of URL</span></div><p class="if">If the blue part doesn’t say <em>Contents of URL</em>: tap it and choose <em>Contents of URL</em>.</p>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="7">
+  <span class="stepnum">7</span>
+  <div class="steptitle">Test it</div>
+  <ol><li>Tap <strong>▶</strong> at the bottom right.</li><li>Say: <em>“Radio check, can you hear every word?”</em></li><li>If your iPhone asks for permission, tap <strong>Allow</strong>.</li><li>Hermie answers out loud.</li><li>Now try: <em>“Hey Siri, Hermie.”</em></li></ol><p>Works? You can delete <em>Old one</em>.</p>
+  <button class="donebtn">Done ✓</button>
+</div>
+<h2 id="updates">New: hear updates while Hermie works</h2>
+<p>Hermie will say things like “Hold on, looking that up” instead of going quiet. Open your <strong>Hermie</strong> shortcut. Keep the 4 actions you have and add 3 more below them.</p>
+<div class="card" data-step="8">
+  <span class="stepnum">8</span>
+  <div class="steptitle">Add Repeat</div>
+  <ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">repeat</span></li><li>Tap <strong>Repeat</strong> (not “Repeat with Each”).</li><li>Tap the blue number and set it to <strong>10 times</strong>.</li></ol><p class="see">You should now see, at the bottom:</p><div class="blk">🔁 Repeat <b>10 times</b></div><div class="blk">🔁 End Repeat</div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="9">
+  <span class="stepnum">9</span>
+  <div class="steptitle">Paste the second link</div>
+  <p><strong>First, tap this box to copy it:</strong></p><button class="copy" data-copy="__BASE_URL__/next?token=__TOKEN__">__BASE_URL__/next?token=__TOKEN__</button>
+<span class="copied">Copied!</span><p>Now go back to Shortcuts:</p><ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">get contents of url</span></li><li>Tap <strong>Get Contents of URL</strong>. It lands at the very bottom.</li><li>Tap its blue part. If something is already in it, delete it so it’s empty.</li><li>Press and hold in the empty spot, then tap <strong>Paste</strong>.</li><li>Tap <strong>Done</strong>. No pill this time.</li></ol><p class="see">You should now see, at the bottom:</p><div class="blk">🔁 Repeat <b>10 times</b></div><div class="blk">🔁 End Repeat</div><div class="blk">⬇️ Get contents of <b>__BASE_URL__/next?token=…</b></div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="10">
+  <span class="stepnum">10</span>
+  <div class="steptitle">Add the second Speak</div>
+  <ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">speak</span></li><li>Tap <strong>Speak Text</strong>.</li></ol><p class="see">You should now see, at the bottom:</p><div class="blk">🔁 Repeat <b>10 times</b></div><div class="blk">🔁 End Repeat</div><div class="blk">⬇️ Get contents of <b>__BASE_URL__/next?token=…</b></div><div class="blk">🔊 Speak <span class="v">Contents of URL</span></div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="11">
+  <span class="stepnum">11</span>
+  <div class="steptitle">Drag both inside the Repeat</div>
+  <ol><li>Press and hold the new <strong>Get Contents of URL</strong> until it lifts.</li><li>Drag it up and drop it <strong>between Repeat and End Repeat</strong>.</li><li>Press and hold the new <strong>Speak</strong>. Drop it <strong>under that one, still above End Repeat</strong>.</li></ol><p class="see">You should now see, at the bottom:</p><div class="blk">🔁 Repeat <b>10 times</b></div><div class="blk" style=margin-left:1.2rem>⬇️ Get contents of <b>__BASE_URL__/next?token=…</b></div><div class="blk" style=margin-left:1.2rem>🔊 Speak <span class="v">Contents of URL</span></div><div class="blk">🔁 End Repeat</div><div class="warn">Both must sit between Repeat and End Repeat, slightly indented. If not, drag them again.</div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="12">
+  <span class="stepnum">12</span>
+  <div class="steptitle">Test the updates</div>
+  <ol><li>Tap <strong>▶</strong> and say: <em>“Radio check, can you hear every word?”</em> This first run switches updates on.</li><li>When it finishes, tap <strong>▶</strong> again and say: <em>“What’s the weather tomorrow?”</em></li><li>You should hear a short update, then the answer.</li></ol>
+  <button class="donebtn">Done ✓</button>
+</div>
+<button class="reset" id="reset">Reset progress</button>
+<h2>Extra: just say “Hey Hermie”</h2>
+<div class="panel"><p>This lets you skip “Hey Siri”. Do it after the test in step 7 works.</p>
+<ol style="margin-left:1.3rem"><li>Open the <strong>Settings</strong> app.</li><li>Tap <strong>Accessibility</strong>.</li><li>Tap <strong>Vocal Shortcuts</strong> (in the Speech section).</li><li>Tap <strong>Set Up</strong>, then <strong>Continue</strong>.</li><li>In the list of actions, find your shortcuts and choose <strong>Hermie</strong>.</li><li>Type <span class="type">Hey Hermie</span></li><li>Say it out loud each time it asks.</li></ol>
+<p class="if">No Hermie in the list? Tap <em>Siri Request</em> instead and type <span class="type">Run Hermie</span></p>
+<p class="if">Your iPhone keeps the mic listening for the phrase, so you’ll see the mic icon at the top. Turn it off in the same place.</p></div>
+<h2>Extra: hear “Go ahead” first</h2>
+<div class="panel"><p>So you know when to start talking:</p>
+<ol style="margin-left:1.3rem"><li>Open the <strong>Hermie</strong> shortcut.</li><li>Tap <strong>Search Actions</strong>, type <span class="type">speak</span> and tap <strong>Speak Text</strong>. It lands at the bottom.</li><li>In that new one, delete the blue part and type <span class="type">Go ahead</span></li><li>Tap its <strong>&gt;</strong> arrow and make sure <strong>Wait Until Finished</strong> is on.</li><li>Press and hold it, then drag it to the very top, above <strong>Dictate Text</strong>.</li></ol></div>
+<h2>Good to know</h2>
+<div class="panel"><p><em>One message per run.</em> To say something else, say “Hey Siri, Hermie” again.</p>
+<p><em>Slow answers.</em> With the updates added, Hermie can take about 2 minutes. If it takes longer, run it again later and just say <em>“answer”</em>. It’s in the PineComm app too.</p></div>
+<h2>If something goes wrong</h2>
+<div class="panel"><h3>“I only got one word”</h3><p>Go back to step 5. The pill at the end must be <strong>URL Encoded Text</strong>.</p>
+<h3>“I didn’t hear anything”</h3><p>Try again first. If it keeps happening, the pill is missing from the end of the link. Go back to step 5.</p>
+<h3>“The link is wrong”</h3><p>Delete the whole link in step 5, then copy and paste it again.</p>
+<h3>Went silent, no answer</h3><p>Run it again and stay quiet, or ask the same thing. Hermie gives you the answer you missed.</p>
+<h3>“The second link is wrong”</h3><p>Copy the link in step 9 again.</p>
+<h3>“I’m still on the last one”</h3><p>Hermie is busy. Wait a minute.</p>
+<h3>Could not connect, or connection lost</h3><p>Open <strong>Tailscale</strong> and make sure it says Connected.</p></div>
+<a class="totop" href="#top">↑ Back to top</a>
+<script>
+(function(){
+  var KEY='pinecomm_shortcut_guide_v3';
+  var cards=[].slice.call(document.querySelectorAll('.card'));
+  var fill=document.getElementById('fill');
+  var plabel=document.getElementById('plabel');
+  var state={};
+  try{state=JSON.parse(localStorage.getItem(KEY))||{}}catch(e){state={}}
+
+  function save(){try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){}}
+
+  function render(){
+    var done=0;
+    cards.forEach(function(c){
+      var n=c.getAttribute('data-step');
+      var isDone=!!state[n];
+      c.classList.toggle('done',isDone);
+      var b=c.querySelector('.donebtn');
+      b.innerHTML=isDone?'<span class="checkmark">Done ✓</span> — tap to undo':'Done ✓';
+      if(isDone)done++;
+    });
+    fill.style.width=(done/cards.length*100)+'%';
+    var next=cards.filter(function(c){return !state[c.getAttribute('data-step')]})[0];
+    plabel.textContent=next?'Step '+next.getAttribute('data-step')+' of '+cards.length:'All done. Go test it.';
+  }
+
+  cards.forEach(function(c){
+    var n=c.getAttribute('data-step');
+    c.querySelector('.donebtn').addEventListener('click',function(){
+      if(state[n]){delete state[n];}
+      else{
+        state[n]=true;
+        var next=cards.filter(function(x){return !state[x.getAttribute('data-step')]})[0];
+        if(next)setTimeout(function(){next.scrollIntoView({behavior:'smooth',block:'start'})},250);
+      }
+      save();render();
+    });
+  });
+
+  [].slice.call(document.querySelectorAll('.copy')).forEach(function(b){
+    b.addEventListener('click',function(){
+      var text=b.getAttribute('data-copy');
+      var note=b.nextElementSibling;
+      function ok(){note.style.display='inline';setTimeout(function(){note.style.display='none'},1500)}
+      if(navigator.clipboard&&navigator.clipboard.writeText){
+        navigator.clipboard.writeText(text).then(ok,function(){
+          fallback(text,ok);
+        });
+      }else{fallback(text,ok)}
+    });
+  });
+
+  function fallback(text,ok){
+    var t=document.createElement('textarea');
+    t.value=text;t.style.position='fixed';t.style.opacity='0';
+    document.body.appendChild(t);t.select();
+    try{document.execCommand('copy');ok()}catch(e){}
+    document.body.removeChild(t);
+  }
+
+  document.getElementById('reset').addEventListener('click',function(){
+    if(confirm('Clear all checkmarks and start over?')){state={};save();render();window.scrollTo({top:0,behavior:'smooth'});}
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

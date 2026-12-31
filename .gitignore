@@ -1,0 +1,26 @@
+# Private: never commit
+token.txt
+config.env
+prompt.txt
+replies.json*
+conversation.json*
+media/
+CLAUDE.local.md
+CLAUDE-REVIEW.md
+.env
+.env.*
+
+# Runtime state
+memory_mode.txt
+say_loop.flag
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+*.swp

@@ -1,0 +1,103 @@
+# PineComm — walkie-talkie radio (v2.16)
+
+Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
+Tailnet-only. Never funnel it; never expose ports.
+
+## Architecture
+- `server.py` — stdlib `ThreadingHTTPServer` on 127.0.0.1:8790 (no frameworks).
+  Served externally via `tailscale serve --https=8447` → 127.0.0.1:8790.
+- `index.html` — single-file page, near-black metal; green = Hermie/ready, red = mic live or error, amber = thinking.
+  The talk pad (v2.15) is a canvas that only *reads* `holding`/`busy`/`speakAudio`/`serverPhase`: never let drawing
+  code drive recording. Fonts are inlined, no outside requests. Server injects `__TOKEN__`
+  at startup: **any edit to server.py or index.html is dead until
+  `systemctl --user restart pinecomm`.** After restart, grep the served page
+  for the version stamp (in `id="ver">`) to confirm it went live.
+- `.venv/` — uv venv on /usr/bin/python3 (3.12). Needs faster-whisper + edge-tts.
+- `replies.json` — last 200 turns `{id, ts, transcript, reply}`, plus `error`
+  (and `partial`) when a turn failed; server is the
+  source of truth, pages sync via `GET /replies?since=<ts>`.
+- `conversation.json` (v2.13) — the current conversation sent to the brain. Ends after 2h quiet
+  or 24 turns; the next one opens with a recap of the last 6 turns (48h max) from `replies.json`.
+  Saying "fresh start" / "new topic" drops it with no recap. Older facts live in Hermes's
+  long-term memory (Hindsight), shared with Telegram: don't build a second store here.
+- `memory_mode.txt` (v2.14) — `quick` or `deep` (default), set by the page switch, `POST /memory`
+  or by saying "quick/deep memory". Quick: current conversation only. Deep: also the recap, plus
+  a Hindsight search for each message of 4+ words (~4s, 7s cap, skipped if it's down).
+  The search uses budget `low`, sized in Hindsight's own bank config, not in this repo:
+  `PATCH 127.0.0.1:9177/v1/default/banks/hermes/config {"updates":{"recall_budget_fixed_low":15}}`
+  (its default of 100 is several times slower). `HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING=true` in
+  `~/.hindsight/profiles/hermes.env` halves every search, Telegram included. Telegram uses `mid`, which is untouched.
+- `config.env` / `prompt.txt` — private settings and system prompt, both gitignored, read at startup
+  (`config.env.example` lists the settings; without `prompt.txt`, `DEFAULT_PROMPT` in server.py is used).
+  This repo is public: names, hostnames, IPs and chat ids go in these files or `CLAUDE.local.md`, never in tracked ones.
+- `token.txt` — auth token; all mutating endpoints use `X-Pinecomm-Token` header.
+
+## Key commands
+```sh
+systemctl --user restart pinecomm          # REQUIRED after any file edit
+systemctl --user status pinecomm
+journalctl --user -u pinecomm -o cat       # request log + errors
+curl -s http://127.0.0.1:8790/health
+curl -sk --resolve <host>:8447:<tailnet-ip> \
+  https://<host>:8447/health   # box can't reach its own ts.net name
+```
+
+## Endpoints
+- `POST /push` — audio upload → whisper → streamed SSE reply (transcript/ack/delta/done/error)
+- `POST /text` — plain text, same streamed flow; `POST /media` — attachments
+- `POST /ask` or `GET /ask?text=...&token=...` — **async**: returns `{"id"}` instantly
+- `GET /reply?id=...&wait=25&token=...` — long-poll an /ask job (max 30s hold);
+  `{"status":"pending"}` or `{"status":"done","reply":"..."}` (errors come back as done)
+- `GET /say?token=...&text=...` (v2.9) — what the Shortcut uses now (`/guide`): holds
+  up to 25s and returns plain speakable text. Slower answers: run again, say "answer".
+  Speaks only the text after the last tool call (`TurnJob.spoken`), not work notes.
+  A single word is never sent to the brain (likely a sentence cut by a missing URL Encode).
+- `GET /next?token=...` (v2.11) — called by the Shortcut's Repeat (10x) after /say: the
+  answer, a spoken update every ~10s, or a space once done. The first call creates
+  `say_loop.flag`, which makes /say return within ~4s; delete the flag if the Repeat is removed.
+  An answer the phone hung up on is offered again on silence or a similar question (10 min).
+- Old Shortcut loop contract (v2.6, still works): /ask 400 (empty) and 409 (busy) also carry an `id`
+  with a speakable reply; every /reply body has `reply`; `bye` is present ONLY when
+  the conversation should end (sign-off phrase, silence, unknown id).
+  Build guide: `GET /guide` (`shortcut-guide.html`, `__TOKEN__` and `__BASE_URL__` injected per request).
+- `GET /status` — busy state from the in-flight TurnJob (`busy/started/elapsed/phase`) + `memory`
+- `GET /replies?since=` — sync missed turns; `GET /manifest.json` — PWA manifest
+- Busy gate: /push, /text and /ask return 409 while a turn is in flight. Take the slot
+  with `_claim_slot` BEFORE transcribing, then hand it to a TurnJob or release it.
+- 403 on any bad/missing token. Always drain request bodies (keep-alive corruption).
+
+## Hard-won gotchas
+- iOS suspends backgrounded pages hard: JS stops, SSE dies. Long brain calls
+  MUST run server-side to completion (TurnJob pattern) — never tie work to the
+  client connection.
+- The brain call runs in a `TurnJob` thread that always finishes and records.
+  It must always call `_release_slot` (in `finally`) or the
+  server reports busy forever.
+- Hermes derives the session id from system prompt + first user message, and long-term recall
+  (~6s, but a turn waits only 3s) lands on the NEXT turn of the same session. Never trim the
+  conversation from the front or change its system prompt mid-way: recall silently stops working.
+- Never tag or prefix messages sent to the brain: Hermes searches memory with the raw text, and the
+  old `[PineComm walkie-talkie]` tag made every recall come back about PineComm itself.
+- The brain stream carries named SSE events (`approval.request`, `hermes.status`) that are not
+  answer text: only unnamed events are parsed as deltas.
+- No sound effect once the mic is open: it would be recorded and transcribed.
+- iOS home-screen apps can report their height minus the status bar (dead band at the bottom): `fitHeight` sets `--app-h`.
+- The page matches synced turns by `id`, never by text: repeated phrases collide.
+- First token flips TurnJob phase `thinking`→`responding` (drives UI + /status).
+- `ack` ("On it…", v2.8) fires on the first `hermes.tool.progress` event or after
+  `ACK_AFTER_S` of silence. It is page-only: never put it in `job.reply` or replies.json.
+- Auto-speak (v2.16, off by default, saved per device in `localStorage`): the page reads its own turns' answers aloud
+  (`spoken` from the `done` event, or from /replies if the stream dropped, 10 min max), plus "On it" and a note every 20s of silence.
+  iOS only allows sound without a touch on an `Audio` element already played in one: keep the single
+  shared `player` and `unlockPlayer`. `start()` must stop speech first, or the mic records it.
+- The page aborts after 40s without bytes, so the relay must keep sending `: ping`.
+- iOS Shortcuts: Get-Contents-of-URL flipped Method POST→GET unpredictably, so
+  /ask accepts both; it also can't hold long connections (hence async /ask).
+- iOS Shortcuts cuts a URL at the first space: dictated text MUST go through the
+  URL Encode action, or the rest of the text and the token vanish (403).
+- The box cannot reach its own ts.net name — test with `curl --resolve` to the
+  tailnet IP (<tailnet-ip>).
+- Whisper mishears names: add them to `PINECOMM_HOTWORDS` in `config.env`.
+- Never put new files in `media/` — a 30-day prune wipes it at startup.
+- House style: bump the version stamp (`id="ver">vX.Y`) on any UI change;
+  `py_compile server.py` before restart; verify live with curl after restart.
