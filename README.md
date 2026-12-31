@@ -14,7 +14,7 @@ your assistant, and the answer streams back to the page. It was built for
 [Hermes Agent](https://github.com/NousResearch/hermes-agent), and the assistant is called "Hermie" throughout.
 
 - **Hold to talk**, or attach photos, videos and files.
-- **Spoken answers:** double-tap a reply to hear it, or turn on auto-speak.
+- **Spoken answers:** double-tap a reply to hear it, or turn on auto-speak. Six voices to choose from.
 - **Survives a locked phone:** answers finish on the server and appear when you come back.
 - **Works with Siri:** a step-by-step Shortcut guide is built in at `/guide`.
 - **Quick or deep memory:** stay in the current chat, or also search long-term memory.

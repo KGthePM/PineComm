@@ -93,13 +93,23 @@ try:
 except ValueError:
     sys.exit("PINECOMM_PORT must be a number, not %r. Fix it in config.env." % os.environ["PINECOMM_PORT"])
 
-# Play-to-speak: edge-tts voice, same as the gateway's tts config.
-TTS_VOICE = "en-US-AriaNeural"
+# Play-to-speak: the edge-tts voices the page offers (v2.26), first one is the default
+# (same as the gateway's tts config). The page gets this list as __VOICES__.
+VOICES = (
+    ("aria", "Aria", "Positive, confident", "en-US-AriaNeural"),
+    ("ava", "Ava", "Expressive, caring", "en-US-AvaNeural"),
+    ("emma", "Emma", "Cheerful, clear", "en-US-EmmaNeural"),
+    ("andrew", "Andrew", "Warm, confident", "en-US-AndrewNeural"),
+    ("brian", "Brian", "Casual, sincere", "en-US-BrianNeural"),
+    ("oliver", "Oliver", "British, friendly", "en-GB-OliverNeural"),
+)
+TTS_VOICES = {v[0]: v[3] for v in VOICES}
+TTS_VOICE = VOICES[0][3]
 TTS_MAX_CHARS = 2000
 
-async def _tts_synthesize(text: str, out_path: str) -> None:
+async def _tts_synthesize(text: str, out_path: str, voice: str) -> None:
     import edge_tts
-    communicate = edge_tts.Communicate(text, TTS_VOICE)
+    communicate = edge_tts.Communicate(text, voice)
     await communicate.save(out_path)
 
 API_BASE = os.environ.get("PINECOMM_API_BASE", "http://127.0.0.1:8642")
@@ -1290,12 +1300,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"url": "/media/" + name, "path": final, "kind": kind}).encode(), "application/json")
 
     def _handle_speak(self):
-        """POST /speak {"text": ...} -> mp3 bytes (audio/mpeg), cached in media/."""
+        """POST /speak {"text": ..., "voice": "aria"} -> mp3 bytes (audio/mpeg), cached in media/."""
         raw = self._check_token()
         if raw is None:
             return
         try:
-            text = json.loads(raw.decode("utf-8")).get("text", "").strip()
+            req = json.loads(raw.decode("utf-8"))
+            text = req.get("text", "").strip()
+            voice = TTS_VOICES.get(str(req.get("voice")), TTS_VOICE)   # only ever a listed voice
         except Exception:  # noqa: BLE001
             self._send(400, b'{"error":"bad json"}', "application/json")
             return
@@ -1303,13 +1315,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, b'{"error":"empty text"}', "application/json")
             return
         text = text[:TTS_MAX_CHARS]
-        key = hashlib.sha256((TTS_VOICE + "|" + text).encode("utf-8")).hexdigest()[:24]
+        key = hashlib.sha256((voice + "|" + text).encode("utf-8")).hexdigest()[:24]
         final = os.path.join(MEDIA_DIR, "tts_%s.mp3" % key)
         if not os.path.isfile(final) or os.path.getsize(final) == 0:
             # Unique name: two requests for the same text must not share a file.
             tmp = "%s.%s.part" % (final, secrets.token_hex(4))
             try:
-                asyncio.run(_tts_synthesize(text, tmp))
+                asyncio.run(_tts_synthesize(text, tmp, voice))
                 if os.path.getsize(tmp) == 0:
                     raise RuntimeError("edge-tts produced an empty file")
                 os.replace(tmp, final)
@@ -1745,7 +1757,8 @@ def serve():
         sys.exit(2)
     _prune_media()
     TOKEN = load_token()
-    PAGE = HTML_TEMPLATE.replace("__TOKEN__", TOKEN).encode()
+    voices = json.dumps([dict(zip(("key", "name", "about"), v)) for v in VOICES])
+    PAGE = HTML_TEMPLATE.replace("__TOKEN__", TOKEN).replace("__VOICES__", voices).encode()
     print("PineComm %s listening on %s:%d (tailnet-only via tailscale serve), assistant %s, model %s, %s" % (
         VERSION, BIND_HOST, BIND_PORT, API_BASE, API_MODEL, "key set" if API_KEY else "no key"), flush=True)
     # Neither may hold up the page: the assistant can start after PineComm does.

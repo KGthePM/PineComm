@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.25)
+# PineComm — walkie-talkie radio (v2.26)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -119,6 +119,9 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
   (`spoken` from the `done` event, or from /replies if the stream dropped, 10 min max), plus "On it" and a note every 20s of silence.
   iOS only allows sound without a touch on an `Audio` element already played in one: keep the single
   shared `player` and `unlockPlayer`. `start()` must stop speech first, or the mic records it.
+- Voice picker (v2.26): `VOICES` in server.py is the only list (first = default), injected into the page as `__VOICES__`; `/speak` takes a
+  `voice` key and falls back to the default. Saved per device in `localStorage`. Page read-aloud only: Siri and Telegram have their own voices.
+  Previews use the shared `player` too.
 - The page aborts after 40s without bytes, so the relay must keep sending `: ping`.
 - iOS Shortcuts: Get-Contents-of-URL flipped Method POST→GET unpredictably, so
   /ask accepts both; it also can't hold long connections (hence async /ask).
