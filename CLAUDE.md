@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.28)
+# PineComm — walkie-talkie radio (v2.30)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -67,6 +67,11 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
   server.py (`ours`, `check_result`) for ports, Tailscale and the assistant, so fix those there.
 - **Never overwrite** `config.env`, `token.txt`, `prompt.txt`, `replies.json`, `conversation.json`, `memory_mode.txt`, `media/` or the
   flag files. Only `--reconfigure` and the retry prompt change `config.env`, after copying it to `config.env.bak`. Never use `tailscale funnel`.
+- Update button (v2.30): `GET /update` (token; `?force=1` from the refresh button) does a `git fetch` at most every 6h and returns `latest`,
+  `notes` (commit titles, so write them for users) and `blocked`; `POST /update` runs `install.sh --update` through `systemd-run`, because a child of
+  this service would be killed by its restart. It holds the turn slot meanwhile. Output goes to `update.log`, whose last paragraph is
+  the error shown on the page. `go_back` returns to the old commit if the new one doesn't install or start. Every push to main reaches users
+  through this button, so bump the stamp and test first.
 - Doctor (v2.23): `.venv/bin/python server.py doctor [--json] [--quick]`, exit 1 if anything failed. To add a check, write
   `_check_x(quick)` returning `(status, message, fix)` and list it in `CHECKS`. Checks only read, and never print the key or token.
   `PINECOMM_DOCTOR_SKIP=service,tailscale` leaves checks out. New subcommands go in `COMMANDS`.

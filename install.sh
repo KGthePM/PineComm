@@ -541,14 +541,18 @@ UNIT_FILE
   warn "PineComm will stop when you log out. To change that: sudo loginctl enable-linger $ME"
 }
 
-wait_healthy() {
+is_healthy() {
   local _
   for _ in {1..60}; do
     if curl -fs -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health"; then return 0; fi
     sleep 0.5
   done
   journalctl --user -u pinecomm -n 15 -o cat --no-pager >&2 || true
-  die "PineComm didn't start within 30 seconds. Its last log lines are above."
+  return 1
+}
+
+wait_healthy() {
+  is_healthy || die "PineComm didn't start within 30 seconds. Its last log lines are above."
 }
 
 setup_tailscale() {
@@ -633,16 +637,34 @@ Commit them or undo them (git checkout -- FILE), then try again."
   PORT=${PORT:-8790}
 }
 
-do_update() {
-  local old new skip=()
-  old=$(page_stamp)
-  git pull --ff-only --quiet || die "The update didn't download (see above). Nothing was changed."
-  new=$(page_stamp)
+# go_back COMMIT WHY: undo an update that doesn't work. check_update made sure there's no other work here to lose.
+go_back() {
+  step "Going back to the version from before..."
+  git reset --quiet --hard "$1"
   setup_packages
   if service_is_ours; then
-    step "Restarting PineComm..."
     systemctl --user restart pinecomm
-    wait_healthy
+    is_healthy || die "$2 The version from before didn't start either. Run ./install.sh to repair it."
+  fi
+  die "$2 PineComm is back on $(page_stamp)."
+}
+
+do_update() {
+  local old new before failed skip=()
+  old=$(page_stamp)
+  before=$(git rev-parse HEAD)
+  git pull --ff-only --quiet || die "The update didn't download (see above). Nothing was changed."
+  new=$(page_stamp)
+  # In a subshell with its own -e: inside an `if`, bash would carry on past a failed step.
+  set +e
+  (set -e; setup_packages)
+  failed=$?
+  set -e
+  [[ $failed == 0 ]] || go_back "$before" "The Python packages for $new didn't install."
+  if service_is_ours; then
+    step "Restarting PineComm..."
+    systemctl --user restart pinecomm || true
+    is_healthy || go_back "$before" "$new didn't start."
   else
     skip=(running service linger)
     warn "there's no background service for this folder. If PineComm is running, restart it by hand."

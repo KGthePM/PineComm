@@ -21,6 +21,7 @@ mockups/
 memory_mode.txt
 say_loop.flag
 say_talk.flag
+update.log
 
 # Python
 .venv/

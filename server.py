@@ -1240,6 +1240,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             self._send(200, json.dumps({"models": local_models()[0]}).encode(), "application/json")
+        elif self.path in ("/update", "/update?force=1"):
+            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+                self._send(403, b'{"error":"bad token"}', "application/json")
+                return
+            self._send(200, json.dumps(update_status(self.path.endswith("force=1"))).encode(), "application/json")
         elif self.path == "/status":
             # Server-truth busy indicator (v2.1): is a turn in flight right now?
             if self.headers.get("X-Pinecomm-Token") != TOKEN:
@@ -1361,6 +1366,24 @@ class Handler(BaseHTTPRequestHandler):
                 return
             _set_mode(mode)
             self._send(200, json.dumps({"memory": mode}).encode(), "application/json")
+        elif self.path == "/update":
+            if self._check_token() is None:
+                return
+            offer = update_status()
+            if offer["running"] or not offer["latest"] or offer["blocked"]:
+                self._send(409, json.dumps({"error": "An update is already running." if offer["running"] else
+                                            offer["blocked"] or "PineComm is already up to date."}).encode(), "application/json")
+                return
+            slot = _claim_slot("updating")
+            if slot is None:
+                self._send(409, b'{"error":"Still answering. Try again in a moment."}', "application/json")
+                return
+            try:
+                os.unlink(UPDATE_LOG)  # its last line must be about this update
+            except OSError:
+                pass
+            threading.Thread(target=start_update, args=(slot,), daemon=True).start()
+            self._send(200, b'{"ok":true}', "application/json")
         elif self.path == "/media":
             self._handle_media_upload()
         elif self.path == "/speak":
@@ -1858,6 +1881,110 @@ def doctor(args):
     if link:
         print("On your phone: %s\nSiri guide:    %s/guide" % (link, link))
     return 1 if failed else 0
+
+
+# --- updates from the page (v2.30): GET /update says whether a newer version is out, POST /update
+# gets it by running `install.sh --update` as its own systemd job, since that restarts this service
+# and would otherwise be killed with it. install.sh goes back to the old version if the new one fails. ---
+UPDATE_AUTO = os.environ.get("PINECOMM_UPDATE_CHECK", "1") != "0"
+UPDATE_LOG = os.path.join(APP_DIR, "update.log")
+UPDATE_UNIT = SERVICE + "-update"
+UPDATE_EVERY_S = 6 * 3600
+UPDATE_RETRY_S = 600   # after a check that failed (offline)
+UPDATE_FORCE_S = 15    # the refresh button can't ask more often than this
+_update_lock = threading.Lock()
+_update_found = {"latest": "", "notes": [], "blocked": ""}  # latest "" = nothing newer
+_update_next = 0.0     # time.monotonic() of the next automatic check
+_update_checked = -1e9
+
+
+def _git(*args, timeout=10):
+    """git's output, or None if it failed. Never asks for a password."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10")
+    try:
+        p = subprocess.run(["git", "-C", APP_DIR, *args], capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def _look_for_update():
+    """What /update offers, or None if the check itself failed."""
+    nothing = {"latest": "", "notes": [], "blocked": ""}
+    top = _git("rev-parse", "--show-toplevel")
+    if not top or os.path.realpath(top) != os.path.realpath(APP_DIR) or not _git("rev-parse", "@{upstream}"):
+        return nothing  # not a clone that follows a remote branch
+    if _git("fetch", "--quiet", timeout=25) is None:
+        return None
+    titles = _git("log", "--format=%s", "HEAD..@{upstream}")
+    if titles is None:
+        return None
+    if not titles:
+        return nothing
+    page = _git("show", "@{upstream}:index.html") or ""
+    blocked = ""
+    if _git("status", "--porcelain", "--untracked-files=no") != "" or _git("rev-list", "@{upstream}..HEAD") != "":
+        blocked = "PineComm's files were changed on that computer, so update it there."
+    elif not (service_info() or {}).get("here") or not shutil.which("systemd-run"):
+        blocked = "PineComm isn't running as a background service. On that computer, run: ./install.sh --update"
+    return {"latest": page_version(page) or "a newer version",
+            "notes": [t[9:] if t.startswith("PineComm ") else t for t in titles.splitlines()[:8]],
+            "blocked": blocked}
+
+
+def _update_running():
+    if _busy_snapshot().get("phase") == "updating":  # just asked for; systemd may not list it yet
+        return True
+    code, out, _ = _run("systemctl", "--user", "show", UPDATE_UNIT, "-p", "ActiveState", "--value")
+    return code == 0 and out.strip() in ("active", "activating", "deactivating")
+
+
+def _update_error():
+    """Why the last update failed, or "". install.sh ends with its message as the last paragraph."""
+    try:
+        with open(UPDATE_LOG, encoding="utf-8", errors="replace") as f:
+            last = f.read().strip().split("\n\n")[-1]
+    except OSError:
+        return ""
+    return "" if last.startswith(("Updated PineComm", "PineComm is up to date")) else last[:400]
+
+
+def update_status(force=False):
+    global _update_found, _update_next, _update_checked
+    running = _update_running()
+    if not running:
+        with _update_lock:  # a second page waits for the first one's check and shares it
+            now = time.monotonic()
+            if now - _update_checked > UPDATE_FORCE_S if force else UPDATE_AUTO and now >= _update_next:
+                found = _look_for_update()
+                _update_checked = time.monotonic()
+                _update_next = _update_checked + (UPDATE_RETRY_S if found is None else UPDATE_EVERY_S)
+                _update_found = found or _update_found
+    return {"current": VERSION, "running": running, "error": "" if running else _update_error(), **_update_found}
+
+
+def start_update(slot):
+    """Run the update, holding the turn slot so no answer is cut off by the restart. Normally the
+    restart ends this process first; still being here afterwards means it failed or had nothing to do."""
+    try:
+        code, _, err = 1, "", ""
+        p = subprocess.run(
+            ["systemd-run", "--user", "--wait", "--collect", "--quiet", "--unit=" + UPDATE_UNIT,
+             "--working-directory=" + APP_DIR, "--setenv=GIT_TERMINAL_PROMPT=0",
+             "--setenv=GIT_SSH_COMMAND=ssh -oBatchMode=yes -oConnectTimeout=10",
+             "bash", "-c", 'exec "$0" --update >"$1" 2>&1 </dev/null',
+             os.path.join(APP_DIR, "install.sh"), UPDATE_LOG],
+            capture_output=True, text=True)
+        code, err = p.returncode, p.stderr.strip()
+        if code and err:  # never started
+            with open(UPDATE_LOG, "w") as f:
+                f.write("The update didn't start: %s\n" % err)
+        print("update finished without a restart (exit %d)" % code, flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("update not started: %s" % e, flush=True)
+    finally:
+        _release_slot(slot)
 
 
 def _log_assistant():

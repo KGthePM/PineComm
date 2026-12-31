@@ -64,6 +64,11 @@ It checks everything from Python to the phone link and says how to fix what's br
 
 ## Update or uninstall
 
+When a new version is out, the page shows **Update available**. Tap it to see what's new and update from your phone.
+If the new version doesn't start, PineComm goes back to the one you had. The refresh button (↻) checks right away.
+
+From the computer:
+
 ```bash
 ./install.sh --update       # get the newest version and restart
 ./install.sh --uninstall    # remove the background service and the Tailscale share
@@ -120,7 +125,8 @@ loginctl enable-linger    # keep running after you log out
 > **Keep PineComm on a private network. Never use Tailscale Funnel or open a port for it.**
 
 - **Anyone who can open the page can use your assistant.** The page contains its own access token, so the token does
-  not keep out other people on your tailnet. If you share your tailnet, restrict the port with Tailscale access rules.
+  not keep out other people on your tailnet. They can also press the update button, which only ever installs the
+  newest version from the place you cloned. If you share your tailnet, restrict the port with Tailscale access rules.
 - Uploaded files are served without a token to anyone who has the link.
 - Transcription is local. **Spoken answers are not:** their text goes to Microsoft's online voices through `edge-tts`.
 - Your messages also go wherever your assistant's model runs.
