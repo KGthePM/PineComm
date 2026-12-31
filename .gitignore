@@ -3,6 +3,9 @@ token.txt*
 config.env
 pin.json*
 sessions.json*
+hub_keys.json*
+pair_code.json*
+members.json*
 config.env.*
 !config.env.example
 prompt.txt

@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.31)
+# PineComm — walkie-talkie radio (v2.32)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -68,11 +68,21 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
   https://<host>:8447/health   # box can't reach its own ts.net name
 ```
 
+## Several computers (channels, being built)
+One PineComm (the hub) will talk to the assistants on others (members) by forwarding to their whole PineComm. Conversation, log, busy slot and open
+question stay on the member. The page can't switch channels yet: v2.32 is only the pairing.
+- Member: `server.py pair` prints a one-time code (10 min, 5 tries, hash in `pair_code.json`); `POST /hub/pair {"code","hub"}` trades it for a key, kept as a
+  hash in `hub_keys.json`. `X-Pinecomm-Hub: <key>` works in place of the token only on `HUB_PATHS`, through `_allowed()`/`_from_hub()`. `unpair` or `POST /hub/unpair` revokes.
+  `GET /hub/whoami` gives name, box, version. A `/next` with a hub key must never create the `say_*.flag` files; `X-Pinecomm-Loop: 1` on `/say` stands in for `say_loop.flag`.
+- Hub: `server.py add-box ADDRESS CODE [NAME]`, `boxes`, `remove-box N`. `members.json` holds the keys in plain text (0600); ids start at 2, channel 1 is this computer.
+  Pairing the same address again keeps its id. NAME is the hub's own label and wins over the member's `PINECOMM_CHANNEL_NAME`.
+- `_box_request` connects to the member's tailnet IP (from `tailscale status`) with its ts.net name for the certificate, because the hub may not resolve ts.net names.
+
 ## Install and ops
 - `install.sh` (Linux): install or repair by default, `--update`, `--uninstall`, `--reconfigure`; `--help` lists the rest. Named functions
   run in order from `STEPS`; everything up to `check_share` only looks, so a new step that changes things goes after it. It reuses
   server.py (`ours`, `check_result`) for ports, Tailscale and the assistant, so fix those there.
-- **Never overwrite** `config.env`, `token.txt`, `pin.json`, `sessions.json`, `prompt.txt`, `replies.json`, `conversation.json`, `memory_mode.txt`, `media/` or the
+- **Never overwrite** `config.env`, `token.txt`, `pin.json`, `sessions.json`, `hub_keys.json`, `members.json`, `prompt.txt`, `replies.json`, `conversation.json`, `memory_mode.txt`, `media/` or the
   flag files. Only `--reconfigure` and the retry prompt change `config.env`, after copying it to `config.env.bak`. Never use `tailscale funnel`.
 - Update button (v2.30): `GET /update` (token; `?force=1` from the refresh button) does a `git fetch` at most every 6h and returns `latest`,
   `notes` (commit titles, so write them for users) and `blocked`; `POST /update` runs `install.sh --update` through `systemd-run`, because a child of

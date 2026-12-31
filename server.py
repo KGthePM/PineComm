@@ -13,6 +13,7 @@ import getpass
 import hashlib
 import hmac
 import html
+import http.client
 import importlib
 import importlib.util
 import json
@@ -22,6 +23,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,8 @@ def _load_config():
 
 _load_config()
 USER_NAME = os.environ.get("PINECOMM_USER_NAME", "User")  # what the brain calls the speaker
+CHANNEL_NAME = os.environ.get("PINECOMM_CHANNEL_NAME") or "Hermie"  # this assistant's name on another PineComm
+BOX_NAME = os.environ.get("PINECOMM_BOX_NAME") or socket.gethostname()
 MAX_MEDIA_BYTES = 500 * 1024 * 1024  # 500 MB ceiling for photos/videos
 
 
@@ -1063,6 +1067,73 @@ def _try_pin(guess):
         return None, "Too many wrong PINs.", wait
 
 
+# --- member of a hub (v2.32): another PineComm (the hub) can use this one with its own key instead of the
+# token. `server.py pair` makes a one-time code, the hub trades it for a key at POST /hub/pair, and only the
+# key's hash is kept. The files are read on each request, so pair and unpair need no restart. ---
+HUB_KEYS_FILE = os.path.join(APP_DIR, "hub_keys.json")    # [{"hash", "label", "added"}]
+PAIR_CODE_FILE = os.path.join(APP_DIR, "pair_code.json")  # {"hash", "expires", "tries"}
+PAIR_LETTERS = "ABCDEFGHJKMNPQRTUVWXYZ2346789"  # nothing that looks like something else
+PAIR_CODE_S = 600
+PAIR_TRIES = 5
+# All a hub key opens. Never a page with the token in it, /ask, /reply or /update.
+HUB_PATHS = {("GET", "/status"), ("GET", "/replies"), ("GET", "/say"), ("GET", "/next"), ("GET", "/hub/whoami"),
+             ("POST", "/memory"), ("POST", "/text"), ("POST", "/media"), ("POST", "/hub/unpair")}
+_hub_lock = threading.Lock()
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _clean_name(text, fallback):
+    """A name that came from another computer, safe to print and show."""
+    return "".join(c for c in str(text or "") if c.isprintable()).strip()[:40] or fallback
+
+
+def _load_hub_keys():
+    try:
+        with open(HUB_KEYS_FILE) as f:
+            return [k for k in json.load(f) if isinstance(k["hash"], str) and k["hash"].isascii()]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _hub_key_ok(key):
+    if not key:
+        return False
+    digest = _sha256(key)
+    return any([hmac.compare_digest(digest, k["hash"]) for k in _load_hub_keys()])
+
+
+def _trade_code(code, label):
+    """A new hub key for the right pairing code, else None. The code works once."""
+    code = re.sub(r"[^A-Z0-9]", "", code.upper())
+    with _hub_lock:
+        try:
+            with open(PAIR_CODE_FILE) as f:
+                saved = json.load(f)
+            good = hmac.compare_digest(_sha256(code), saved["hash"])
+            tries, live = int(saved["tries"]) + 1, time.time() < float(saved["expires"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if live and not good and tries < PAIR_TRIES:
+            _write_private(PAIR_CODE_FILE, {**saved, "tries": tries})
+            return None
+        os.unlink(PAIR_CODE_FILE)
+        if not (live and good):
+            return None
+        key = secrets.token_urlsafe(32)
+        _write_private(HUB_KEYS_FILE, _load_hub_keys() + [
+            {"hash": _sha256(key), "label": label, "added": time.strftime("%Y-%m-%d %H:%M")}])
+        print("paired with %s" % label, flush=True)
+        return key
+
+
+def _forget_hub_key(digest):
+    with _hub_lock:
+        _write_private(HUB_KEYS_FILE, [k for k in _load_hub_keys() if k["hash"] != digest])
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1125,8 +1196,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _unlock(self):
-        """POST /unlock {"pin"}: the only POST without a token, so it reads little and says little."""
+    def _small_json(self):
+        """The body of a POST that needs no token, so it reads little. {} if it isn't a JSON object,
+        None if it was refused."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -1134,11 +1206,46 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 <= length <= 1024:
             self.close_connection = True  # the body is left unread
             self._send(400, b'{"error":"bad request"}', "application/json")
+            return None
+        try:
+            body = json.loads(self.rfile.read(length))
+        except ValueError:
+            body = None
+        return body if isinstance(body, dict) else {}
+
+    def _from_hub(self):
+        """Is this a hub with a valid key, on one of the paths a hub may use?"""
+        return ((self.command, urllib.parse.urlparse(self.path).path) in HUB_PATHS
+                and _hub_key_ok(self.headers.get("X-Pinecomm-Hub")))
+
+    def _allowed(self):
+        """The page's token, or a hub's key where that's enough."""
+        return self.headers.get("X-Pinecomm-Token") == TOKEN or self._from_hub()
+
+    def _hub_pair(self):
+        """POST /hub/pair {"code", "hub"}: no token, the code is the secret."""
+        body = self._small_json()
+        if body is None:
             return
         try:
-            guess = json.loads(self.rfile.read(length))["pin"]
-        except (ValueError, KeyError, TypeError):
-            guess = None
+            key = _trade_code(str(body.get("code") or ""), _clean_name(body.get("hub"), "another PineComm"))
+        except OSError as e:
+            print("pairing failed: %s" % e, flush=True)
+            self._send(500, b'{"error":"PineComm couldn\'t save this there. Is its disk full?"}', "application/json")
+            return
+        if key is None:
+            self._send(403, b'{"error":"That code is wrong, used or older than 10 minutes. Make a new one with: server.py pair"}',
+                       "application/json")
+            return
+        self._send(200, json.dumps({"key": key, "name": CHANNEL_NAME, "box": BOX_NAME, "version": VERSION}).encode(),
+                   "application/json")
+
+    def _unlock(self):
+        """POST /unlock {"pin"}."""
+        body = self._small_json()
+        if body is None:
+            return
+        guess = body.get("pin")
         if not isinstance(guess, str) or not re.fullmatch(r"[0-9]{4,8}", guess):
             self._send(400, b'{"error":"A PIN is 4 to 8 digits."}', "application/json")
             return
@@ -1198,8 +1305,9 @@ class Handler(BaseHTTPRequestHandler):
         jid = _register_ask(job)
         self._send(200, json.dumps({"id": jid}).encode(), "application/json")
 
-    def _say(self, text):
-        """One Shortcut turn. Returns (plain speakable text, job answered or None)."""
+    def _say(self, text, loop=False):
+        """One Shortcut turn. Returns (plain speakable text, job answered or None).
+        loop: the caller is a hub whose Shortcut polls /next."""
         global _last_say, _say_current
         text = (text or "").strip()
         norm = _norm_text(text)
@@ -1237,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
         job.nexts = 0
         job.delivered = job.turn_offered = False  # "answer" replays the question, then listens
         _say_current = job
-        if os.path.exists(SAY_LOOP_FLAG):
+        if loop or os.path.exists(SAY_LOOP_FLAG):
             # The Shortcut polls /next: answer fast or say what's happening.
             _wait_job(job, SAY_FIRST_S, or_tool=True)
             if not job.done:
@@ -1304,19 +1412,23 @@ class Handler(BaseHTTPRequestHandler):
             # GET /say?token=...&text=... (v2.9): text comes LAST so the
             # Shortcut is "paste this link, add the pill at the end".
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            if qs.get("token", [""])[0] != TOKEN:
+            hub = self._from_hub()
+            if not hub and qs.get("token", [""])[0] != TOKEN:
                 self._send(403, b"The link is wrong. Copy it again from the guide.", "text/plain; charset=utf-8")
                 return
-            self._send_spoken(*self._say(qs.get("text", [""])[0]))
+            loop = hub and self.headers.get("X-Pinecomm-Loop") == "1"
+            self._send_spoken(*self._say(qs.get("text", [""])[0], loop))
         elif urllib.parse.urlparse(self.path).path == "/next":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            if qs.get("token", [""])[0] != TOKEN:
+            hub = self._from_hub()
+            if not hub and qs.get("token", [""])[0] != TOKEN:
                 self._send(403, b"The second link is wrong. Copy it again from the guide.", "text/plain; charset=utf-8")
                 return
-            if not os.path.exists(SAY_LOOP_FLAG):
+            # The flags are about this computer's own Shortcut, so a hub's call never sets them.
+            if not hub and not os.path.exists(SAY_LOOP_FLAG):
                 open(SAY_LOOP_FLAG, "w").close()
             talk = qs.get("talk", [""])[0] == "1"
-            if talk and not os.path.exists(SAY_TALK_FLAG):
+            if talk and not hub and not os.path.exists(SAY_TALK_FLAG):
                 open(SAY_TALK_FLAG, "w").close()
             self._send_spoken(*self._next(talk))
         elif self.path.startswith("/ask"):
@@ -1421,16 +1533,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             self._send(200, json.dumps(update_status(self.path.endswith("force=1"))).encode(), "application/json")
+        elif self.path == "/hub/whoami":
+            if not self._from_hub():
+                self._send(403, b'{"error":"bad key"}', "application/json")
+                return
+            self._send(200, json.dumps({"name": CHANNEL_NAME, "box": BOX_NAME, "version": VERSION}).encode(), "application/json")
         elif self.path == "/status":
             # Server-truth busy indicator (v2.1): is a turn in flight right now?
-            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+            if not self._allowed():
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             self._send(200, json.dumps({
                 **_busy_snapshot(), "memory": memory_mode, "asking": _question_open()}).encode(), "application/json")
         elif self.path.startswith("/replies"):
             # Finished-turn sync for pages that were suspended mid-answer (v1.5).
-            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+            if not self._allowed():
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             try:
@@ -1443,10 +1560,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
 
     def _check_token(self):
-        """Drain the body (keep-alive safety), then verify the token."""
+        """Drain the body (keep-alive safety), then verify the token (or a hub's key)."""
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length else b""
-        if self.headers.get("X-Pinecomm-Token") != TOKEN:
+        if not self._allowed():
             self._send(403, b'{"error":"bad token"}', "application/json")
             return None
         if not raw:
@@ -1466,6 +1583,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/unlock":
             self._unlock()
+        elif self.path == "/hub/pair":
+            self._hub_pair()
+        elif self.path == "/hub/unpair":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if not self._from_hub():
+                self._send(403, b'{"error":"bad key"}', "application/json")
+                return
+            _forget_hub_key(_sha256(self.headers["X-Pinecomm-Hub"]))
+            self._send(200, b'{"ok":true}', "application/json")
         elif self.path == "/push":
             ctype = self.headers.get("Content-Type", "")
             suffix = ".mp4" if "mp4" in ctype else (".ogg" if "ogg" in ctype else (".webm" if "webm" in ctype else ".bin"))
@@ -1571,7 +1699,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_media_upload(self):
         length = int(self.headers.get("Content-Length", "0"))
-        if self.headers.get("X-Pinecomm-Token") != TOKEN:
+        if not self._allowed():
             self.close_connection = True
             self._send(403, b'{"error":"bad token"}', "application/json")
             return
@@ -2265,8 +2393,191 @@ def new_token(args):
     return 0
 
 
+def pair(args):
+    code = "".join(secrets.choice(PAIR_LETTERS) for _ in range(8))
+    _write_private(PAIR_CODE_FILE, {"hash": _sha256(code), "expires": time.time() + PAIR_CODE_S, "tries": 0})
+    shown, link = code[:4] + "-" + code[4:], phone_link()
+    print("Pairing code: %s   (works once, for 10 minutes)" % shown)
+    if link:
+        print("\nOn the computer whose page you use, in its PineComm folder, run:\n"
+              "  .venv/bin/python server.py add-box %s %s" % (link, shown))
+    else:
+        print("\nThis computer isn't shared on your tailnet yet, so the other one can't reach it. Run ./install.sh first.")
+    return 0 if link else 1
+
+
+def unpair(args):
+    keys = _load_hub_keys()
+    if not keys:
+        print("No other PineComm can use this one.")
+        return 0
+    if not args:
+        print("These can use this PineComm:")
+        for n, k in enumerate(keys, 1):
+            print("  %d  %s, since %s" % (n, k.get("label", "?"), k.get("added", "?")))
+        print("To remove one: server.py unpair NUMBER")
+        return 0
+    if not (args[0].isdecimal() and 1 <= int(args[0]) <= len(keys)):
+        print("Pick a number from the list: server.py unpair", file=sys.stderr)
+        return 2
+    gone = keys[int(args[0]) - 1]
+    _forget_hub_key(gone["hash"])
+    print("%s can't use this PineComm any more." % gone.get("label", "It"))
+    return 0
+
+
+# --- hub (v2.32): the other PineComms this one can use. Everything about a conversation stays on its own computer. ---
+MEMBERS_FILE = os.path.join(APP_DIR, "members.json")  # {"2": {"name", "box", "base", "ip", "key", "added"}}; 1 is this one
+
+
+def _load_members():
+    try:
+        with open(MEMBERS_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+class _BoxConnection(http.client.HTTPSConnection):
+    """HTTPS to a tailnet IP, with the certificate checked against the ts.net name. Many Linux
+    computers can't look up ts.net names, and none needs to: `tailscale status` has the IP."""
+
+    def __init__(self, host, port, ip, timeout):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._ip = ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+def _box_request(member, method, path, body=None, timeout=5):
+    """(status, parsed answer) from another PineComm. Raises OSError or HTTPException if it can't be reached."""
+    url = urllib.parse.urlsplit(member["base"])
+    if url.scheme == "https":
+        conn = _BoxConnection(url.hostname, url.port or 443, member["ip"], timeout)
+    else:  # find_box only allows this for 127.0.0.1
+        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
+    try:
+        headers = {"X-Pinecomm-Hub": member["key"]} if member.get("key") else {}
+        conn.request(method, path, json.dumps(body or {}) if method == "POST" else None, headers)
+        resp = conn.getresponse()
+        try:
+            answer = json.loads(resp.read(1 << 20))
+        except ValueError:
+            answer = None
+        return resp.status, answer if isinstance(answer, dict) else {}
+    finally:
+        conn.close()
+
+
+def find_box(address):
+    """({"base", "ip"}, "") for an address like https://name.tailnet.ts.net:8447, name or name:8447,
+    or (None, why not). Only computers on this tailnet."""
+    try:
+        url = urllib.parse.urlsplit(address if "://" in address else "https://" + address)
+        host, port = (url.hostname or "").rstrip("."), url.port
+    except ValueError:
+        return None, "%s isn't an address" % address
+    if url.scheme == "http" and host == "127.0.0.1":
+        return {"base": "http://127.0.0.1:%d" % (port or 80), "ip": host}, ""
+    if url.scheme != "https" or not host:
+        return None, "the address has to start with https://"
+    port = port or (443 if "://" in address else 8447)
+    status, err = _tailscale_json("status")
+    if status is None:
+        return None, err
+    for peer in (status.get("Peer") or {}).values():
+        name = (peer.get("DNSName") or "").rstrip(".").lower()
+        if name and host in (name, name.split(".")[0]) and peer.get("TailscaleIPs"):
+            return {"base": "https://%s:%d" % (name, port), "ip": peer["TailscaleIPs"][0]}, ""
+    return None, "there's no other computer called %s on your tailnet" % host
+
+
+def _drop_key(member):
+    """Tell a box to forget our key. True if it did."""
+    try:
+        return _box_request(member, "POST", "/hub/unpair")[0] == 200
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def add_member(address, code, name=""):
+    """Trade a pairing code for a key and remember the box. (id, member, "") or (None, None, why not)."""
+    box, err = find_box(address)
+    if box is None:
+        return None, None, err
+    try:
+        status, got = _box_request(box, "POST", "/hub/pair", {"code": code, "hub": BOX_NAME}, timeout=15)
+    except (OSError, http.client.HTTPException) as e:
+        return None, None, "can't reach PineComm at %s (%s)" % (box["base"], e)
+    if status == 404:
+        return None, None, "the PineComm there is too old to be paired. Update it first"
+    if status != 200 or not got.get("key"):
+        return None, None, got.get("error") or "PineComm there answered with error %d" % status
+    member = {"name": _clean_name(name or got.get("name"), "Hermie"), "box": _clean_name(got.get("box"), "?"),
+              **box, "key": got["key"], "added": time.strftime("%Y-%m-%d %H:%M")}
+    try:
+        members = _load_members()
+        old = next((i for i, m in members.items() if m["base"] == box["base"]), None)
+        if old:  # paired again: same channel, new key
+            _drop_key(members[old])
+        new_id = old or str(next(n for n in range(2, 1000) if str(n) not in members))
+        _write_private(MEMBERS_FILE, {**members, new_id: member})
+    except (OSError, ValueError) as e:
+        _drop_key(member)
+        return None, None, "can't save members.json (%s)" % e
+    return new_id, member, ""
+
+
+def add_box(args):
+    if len(args) < 2:
+        print("Usage: server.py add-box ADDRESS CODE [NAME]\nRun `server.py pair` on the other computer to get the first two.",
+              file=sys.stderr)
+        return 2
+    new_id, member, err = add_member(args[0], args[1], " ".join(args[2:]))
+    if err:
+        print("Not paired: %s." % err.rstrip("."), file=sys.stderr)
+        return 1
+    print("Paired. Channel %s is %s on %s." % (new_id, member["name"], member["box"]))
+    return 0
+
+
+def boxes(args):
+    members = _load_members()
+    print("1  %s on %s: this computer, %s" % (CHANNEL_NAME, BOX_NAME, VERSION))
+    down = 0
+    for i, m in sorted(members.items(), key=lambda x: int(x[0])):
+        try:
+            code, who = _box_request(m, "GET", "/hub/whoami")
+            state = {200: "online, %s" % who.get("version"),
+                     403: "refused our key. Pair it again"}.get(code, "answered with error %d" % code)
+        except (OSError, http.client.HTTPException) as e:
+            code, state = 0, "offline (%s)" % e
+        down += code != 200
+        print("%s  %s on %s: %s" % (i, m["name"], m["box"], state))
+    if not members:
+        print("No other computers. Run `server.py pair` on one to add it.")
+    return 1 if down else 0
+
+
+def remove_box(args):
+    members = _load_members()
+    if len(args) != 1 or args[0] not in members:
+        print("Usage: server.py remove-box NUMBER, with a number from `server.py boxes` (not 1)", file=sys.stderr)
+        return 2
+    member = members.pop(args[0])
+    told = _drop_key(member)
+    _write_private(MEMBERS_FILE, members)
+    print("Removed %s on %s." % (member["name"], member["box"]))
+    if not told:
+        print("It couldn't be reached, so it still accepts the old key. On that computer, run: server.py unpair")
+    return 0
+
+
 # server.py <name> [args]: each returns an exit code
-COMMANDS = {"doctor": doctor, "set-pin": set_pin, "clear-pin": clear_pin, "new-token": new_token}
+COMMANDS = {"doctor": doctor, "set-pin": set_pin, "clear-pin": clear_pin, "new-token": new_token,
+            "pair": pair, "unpair": unpair, "add-box": add_box, "boxes": boxes, "remove-box": remove_box}
 
 
 def main(argv):
@@ -2279,7 +2590,14 @@ def main(argv):
           "       server.py doctor [--json] [--quick]   check the setup and say how to fix it\n"
           "       server.py set-pin                     ask for a PIN before showing the page (once per device)\n"
           "       server.py clear-pin                   stop asking\n"
-          "       server.py new-token                   replace the access token",
+          "       server.py new-token                   replace the access token\n"
+          "\n"
+          "Several computers:\n"
+          "       server.py pair                        let another PineComm use this one: shows a one-time code\n"
+          "       server.py unpair [NUMBER]             list who can use this one, or remove one\n"
+          "       server.py add-box ADDRESS CODE [NAME] use another PineComm from this one\n"
+          "       server.py boxes                       list them and check they answer\n"
+          "       server.py remove-box NUMBER           stop using one",
           file=sys.stdout if wants_help else sys.stderr)
     return 0 if wants_help else 2
 
