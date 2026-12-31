@@ -1,6 +1,8 @@
 # Private: never commit
 token.txt
 config.env
+config.env.*
+!config.env.example
 prompt.txt
 replies.json*
 conversation.json*
@@ -9,6 +11,8 @@ CLAUDE.local.md
 CLAUDE-REVIEW.md
 HANDOFF.md
 CHANNELS-PLAN.md
+INSTALLER-PLAN.md
+PINECOMM-INSTALLER-PLAN.md
 mockups/
 .env
 .env.*

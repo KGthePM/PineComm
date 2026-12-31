@@ -8,6 +8,7 @@ bubble itself when the chair decides the reply is worth hearing elsewhere.
 """
 import asyncio
 import base64
+import errno
 import hashlib
 import html
 import json
@@ -17,10 +18,12 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,18 +48,21 @@ def _load_config():
 
 _load_config()
 USER_NAME = os.environ.get("PINECOMM_USER_NAME", "User")  # what the brain calls the speaker
-os.makedirs(MEDIA_DIR, exist_ok=True)
 MAX_MEDIA_BYTES = 500 * 1024 * 1024  # 500 MB ceiling for photos/videos
 
-# Prune uploads older than 30 days at startup (vision sidecars prune too)
-_now = time.time()
-for _name in os.listdir(MEDIA_DIR):
-    _p = os.path.join(MEDIA_DIR, _name)
-    try:
-        if os.path.isfile(_p) and (_now - os.path.getmtime(_p)) > 30 * 86400:
-            os.unlink(_p)
-    except OSError:
-        pass
+
+def _prune_media():
+    """Delete uploads older than 30 days at startup (vision sidecars prune too)."""
+    os.makedirs(MEDIA_DIR, exist_ok=True)
+    now = time.time()
+    for name in os.listdir(MEDIA_DIR):
+        path = os.path.join(MEDIA_DIR, name)
+        try:
+            if os.path.isfile(path) and (now - os.path.getmtime(path)) > 30 * 86400:
+                os.unlink(path)
+        except OSError:
+            pass
+
 
 # Content-Type -> (extension, kind); kind drives how the page renders it.
 MEDIA_TYPES = {
@@ -79,7 +85,10 @@ EXT_CONTENT_TYPES = {
 }
 
 BIND_HOST = "127.0.0.1"
-BIND_PORT = int(os.environ.get("PINECOMM_PORT", "8790"))
+try:
+    BIND_PORT = int(os.environ.get("PINECOMM_PORT") or 8790)
+except ValueError:
+    sys.exit("PINECOMM_PORT must be a number, not %r. Fix it in config.env." % os.environ["PINECOMM_PORT"])
 
 # Play-to-speak: edge-tts voice, same as the gateway's tts config.
 TTS_VOICE = "en-US-AriaNeural"
@@ -104,6 +113,46 @@ for _path in () if API_KEY else (os.path.expanduser("~/.hermes/.env"),):
         pass
 
 CHAT_TIMEOUT_S = 110
+CHECK_TIMEOUT_S = 5
+
+
+def check_assistant():
+    """Test the assistant's address, key and model name. Returns (code, message), code being
+    ok | unreachable | bad_key | no_model | not_openai. Lists the models and nothing more:
+    a chat completion would run a real turn, and Hermes would open a session for it."""
+    try:
+        req = urllib.request.Request(API_BASE + "/v1/models", headers={"Authorization": "Bearer " + API_KEY})
+        with urllib.request.urlopen(req, timeout=CHECK_TIMEOUT_S) as resp:
+            models = [str(m["id"]) for m in json.load(resp)["data"]]
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return "bad_key", ("the assistant at %s rejected the API key" % API_BASE if API_KEY
+                               else "the assistant at %s wants an API key and none is set" % API_BASE)
+        return "not_openai", "%s/v1/models answered HTTP %d, so it doesn't look like an OpenAI-compatible API" % (
+            API_BASE, e.code)
+    except (ValueError, KeyError, TypeError) as e:  # bad address, or an answer that isn't a model list
+        if isinstance(e, ValueError) and not isinstance(e, json.JSONDecodeError):
+            return "unreachable", "%s isn't a usable address (%s)" % (API_BASE, e)
+        return "not_openai", "%s/v1/models didn't return a model list, so it doesn't look like an OpenAI-compatible API" % API_BASE
+    except Exception as e:  # noqa: BLE001 - refused, timed out, unknown host, hung up...
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, ConnectionRefusedError):
+            return "unreachable", "nothing listening at %s" % API_BASE
+        return "unreachable", "can't reach %s (%s)" % (API_BASE, reason)
+    if API_MODEL not in models:
+        return "no_model", 'the assistant answered, but model "%s" is not in its list (%s)' % (
+            API_MODEL, ", ".join(models[:10]) or "empty")
+    return "ok", "the assistant at %s answered and knows the model %s" % (API_BASE, API_MODEL)
+
+
+def _plain_error(e):
+    """A failed turn's reason, in words for the page."""
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (401, 403):
+            return "your assistant rejected the API key"
+    elif isinstance(e, urllib.error.URLError):  # never connected
+        return "can't reach your assistant at %s. Is it running?" % API_BASE
+    return str(e) or type(e).__name__
 
 # Quick "on it" (v2.8): shown when Hermie starts using a tool (those turns run
 # ~30s, plain answers ~5s) or has said nothing for ACK_AFTER_S. Never recorded.
@@ -131,7 +180,10 @@ def _load_prompt():
 
 SYSTEM_PROMPT = _load_prompt()
 
+WHISPER_MODEL = os.environ.get("PINECOMM_WHISPER_MODEL") or "base"
+WHISPER_WARM = os.environ.get("PINECOMM_WHISPER_WARM", "1") != "0"
 whisper_model = None
+_whisper_lock = threading.Lock()  # a message during the warm-up waits for that load
 
 # --- finished-turn store (background-survivable replies, v1.5) ---
 # Every completed brain answer is recorded here regardless of whether the
@@ -390,10 +442,13 @@ WHISPER_HOTWORDS = os.environ.get("PINECOMM_HOTWORDS", "Hermie PineComm")
 
 def get_model():
     global whisper_model
-    if whisper_model is None:
-        from faster_whisper import WhisperModel
-        whisper_model = WhisperModel("base", device="cpu", compute_type="int8")
-    return whisper_model
+    with _whisper_lock:
+        if whisper_model is None:
+            t0 = time.monotonic()
+            from faster_whisper import WhisperModel
+            whisper_model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+            print("speech model %s loaded in %.1fs" % (WHISPER_MODEL, time.monotonic() - t0), flush=True)
+        return whisper_model
 
 
 def transcribe(raw: bytes, suffix: str) -> str:
@@ -726,7 +781,7 @@ class TurnJob:
             if not self.reply:
                 raise RuntimeError("empty reply")
         except Exception as e:  # noqa: BLE001
-            self.error = str(e) or type(e).__name__
+            self.error = _plain_error(e)
             print("turn %s failed:" % self.id, flush=True)
             traceback.print_exc()
             _remember_turn(self.text, (self.reply + " [cut off]") if self.reply
@@ -750,17 +805,26 @@ class TurnJob:
 
 def load_token() -> str:
     if not os.path.exists(TOKEN_FILE):
-        with open(TOKEN_FILE, "w") as f:
+        with open(os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
             f.write(secrets.token_hex(16))
     with open(TOKEN_FILE) as f:
         return f.read().strip()
 
 
-TOKEN = load_token()
+TOKEN = ""  # set by serve(), like PAGE: importing this file or running a subcommand creates nothing
+PAGE = b""
 
 with open(HTML_FILE) as f:
     HTML_TEMPLATE = f.read()
-PAGE = HTML_TEMPLATE.replace("__TOKEN__", TOKEN).encode()
+
+
+def page_version(page):
+    """The version stamp in a PineComm page, or ""."""
+    found = re.search(r'id="ver">([^<]+)<', page)
+    return found.group(1) if found else ""
+
+
+VERSION = page_version(HTML_TEMPLATE)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1355,6 +1419,44 @@ class Handler(BaseHTTPRequestHandler):
         # job thread finishes the brain call and records the reply either way
 
 
+def _log_assistant():
+    code, message = check_assistant()
+    print("assistant check: %s: %s" % ("OK" if code == "ok" else "PROBLEM", message), flush=True)
+
+
+def _warm_whisper():
+    try:
+        get_model()
+    except Exception as e:  # noqa: BLE001 - the first voice message tries again
+        print("speech model not loaded: %s" % e, flush=True)
+
+
+def serve():
+    global TOKEN, PAGE
+    try:
+        server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
+    except (OSError, OverflowError) as e:
+        if getattr(e, "errno", None) == errno.EADDRINUSE:
+            print("Port %d is already in use. Is PineComm already running? (systemctl --user status pinecomm) "
+                  "Or set PINECOMM_PORT in config.env." % BIND_PORT, file=sys.stderr, flush=True)
+        else:
+            print("Can't listen on port %d (%s). Set another PINECOMM_PORT in config.env." % (BIND_PORT, e),
+                  file=sys.stderr, flush=True)
+        sys.exit(2)
+    _prune_media()
+    TOKEN = load_token()
+    PAGE = HTML_TEMPLATE.replace("__TOKEN__", TOKEN).encode()
+    print("PineComm %s listening on %s:%d (tailnet-only via tailscale serve), assistant %s, model %s, %s" % (
+        VERSION, BIND_HOST, BIND_PORT, API_BASE, API_MODEL, "key set" if API_KEY else "no key"), flush=True)
+    # Neither may hold up the page: the assistant can start after PineComm does.
+    threading.Thread(target=_log_assistant, daemon=True).start()
+    if WHISPER_WARM:
+        threading.Thread(target=_warm_whisper, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 if __name__ == "__main__":
-    print("PineComm listening on %s:%d (tailnet-only via tailscale serve)" % (BIND_HOST, BIND_PORT), flush=True)
-    ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler).serve_forever()
+    serve()

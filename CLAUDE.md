@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.21)
+# PineComm — walkie-talkie radio (v2.22)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -36,6 +36,12 @@ Tailnet-only. Never funnel it; never expose ports.
 - `config.env` / `prompt.txt` — private settings and system prompt, both gitignored, read at startup
   (`config.env.example` lists the settings; without `prompt.txt`, `DEFAULT_PROMPT` in server.py is used).
   This repo is public: names, hostnames, IPs and chat ids go in these files or `CLAUDE.local.md`, never in tracked ones.
+- Startup (v2.22): `serve()` binds first (port taken = one line, exit 2), then makes the token, prunes `media/` and starts two
+  threads: `check_assistant()` logs one line, and the speech model loads (`PINECOMM_WHISPER_WARM=0` turns that off,
+  `PINECOMM_WHISPER_MODEL` picks the model). Importing server.py must stay free of side effects: put startup work in `serve()`.
+  `check_assistant()` lists `/v1/models`. Never test the assistant with a chat completion: it runs a real turn.
+- `tests/fake_api.py` (v2.22) — stand-in assistant: `python3 tests/fake_api.py --port 9642 --key test`. Test in a copy of the
+  repo with an empty `HOME` and its own `PINECOMM_PORT`, never against the live files.
 - `token.txt` — auth token; all mutating endpoints use `X-Pinecomm-Token` header.
 
 ## Key commands
