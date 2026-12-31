@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.32)
+# PineComm — walkie-talkie radio (v2.34)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -68,15 +68,23 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
   https://<host>:8447/health   # box can't reach its own ts.net name
 ```
 
-## Several computers (channels, being built)
-One PineComm (the hub) will talk to the assistants on others (members) by forwarding to their whole PineComm. Conversation, log, busy slot and open
-question stay on the member. The page can't switch channels yet: v2.32 is only the pairing.
+## Several computers (channels)
+One PineComm (the hub) talks to the assistants on others (members) by forwarding to their whole PineComm. Conversation, log, busy slot and open
+question stay on the member. Not done yet: Siri picking a channel.
 - Member: `server.py pair` prints a one-time code (10 min, 5 tries, hash in `pair_code.json`); `POST /hub/pair {"code","hub"}` trades it for a key, kept as a
   hash in `hub_keys.json`. `X-Pinecomm-Hub: <key>` works in place of the token only on `HUB_PATHS`, through `_allowed()`/`_from_hub()`. `unpair` or `POST /hub/unpair` revokes.
   `GET /hub/whoami` gives name, box, version. A `/next` with a hub key must never create the `say_*.flag` files; `X-Pinecomm-Loop: 1` on `/say` stands in for `say_loop.flag`.
 - Hub: `server.py add-box ADDRESS CODE [NAME]`, `boxes`, `remove-box N`. `members.json` holds the keys in plain text (0600); ids start at 2, channel 1 is this computer.
   Pairing the same address again keeps its id. NAME is the hub's own label and wins over the member's `PINECOMM_CHANNEL_NAME`.
 - `_box_request` connects to the member's tailnet IP (from `tailscale status`) with its ts.net name for the certificate, because the hub may not resolve ts.net names.
+- Hub routes (v2.33), page token: `GET /channels` (all channels, 3s cache), `POST /hub/members {"address","code","name"}` (pair from the page), and `/ch/<id>/` +
+  `status`, `replies`, `memory`, `text`, `push`, `media`. `GET /ch/<id>/media/<file>` needs no token, like `/media/`. Channel 1 keeps the plain paths.
+  `/ch/<id>/push` transcribes here, then sends text to the member even if the phone has left. `_sending` marks the channel busy until the member has it: always release it in `finally`.
+  Never send a turn twice. A member that is off or refuses our key gives 502 with a sentence the page shows as it is.
+- Page (v2.34): `cur` is the channel, `chPath()` every call's path, `chKey()` every per-channel storage key (id + `uid`, because a new box can get an old number; channel 1 keeps the old keys).
+  Anything that waits on the network and then touches the log or the status must note `cur` first and check `isCur()` after. `switchTo()` never stops a turn: it marks it `gone`, the
+  message still goes to its own channel, and the answer comes with that channel's next sync. Names from other computers go in with `textContent` only.
+  The Hermie/Local button only shows on channel 1. With one channel there is no pill; tapping the version number opens the same panel for pairing.
 
 ## Install and ops
 - `install.sh` (Linux): install or repair by default, `--update`, `--uninstall`, `--reconfigure`; `--help` lists the rest. Named functions

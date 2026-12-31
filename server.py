@@ -33,6 +33,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -549,6 +550,9 @@ def get_model():
         return whisper_model
 
 
+_whisper_lock = threading.Lock()  # channels can send at the same time (v2.33); the CPU does one at a time
+
+
 def transcribe(raw: bytes, suffix: str) -> str:
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "in" + suffix)
@@ -563,8 +567,9 @@ def transcribe(raw: bytes, suffix: str) -> str:
         ).stdout
         import numpy as np
         audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
-        segments, _ = get_model().transcribe(audio, vad_filter=True, hotwords=WHISPER_HOTWORDS)
-        return " ".join(s.text for s in segments).strip()
+        with _whisper_lock:
+            segments, _ = get_model().transcribe(audio, vad_filter=True, hotwords=WHISPER_HOTWORDS)
+            return " ".join(s.text for s in segments).strip()
 
 
 def chat_stream(text, image_b64=None, on_tool=None, local=""):
@@ -1240,6 +1245,244 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"key": key, "name": CHANNEL_NAME, "box": BOX_NAME, "version": VERSION}).encode(),
                    "application/json")
 
+    # --- /ch/<id>/... (v2.33): the same calls the page makes here, answered by another PineComm ---
+    def _ch_find(self):
+        """(id, member, path, query) from /ch/<id>/<path>, or None after a 404."""
+        url = urllib.parse.urlparse(self.path)
+        m = re.fullmatch(r"/ch/([0-9]{1,4})(/.+)", url.path)
+        member = _members_or_none().get(m.group(1)) if m else None
+        if member is None:
+            self._send(404, b'{"error":"no such channel"}', "application/json")
+            return None
+        return m.group(1), member, m.group(2), url.query
+
+    def _ch_down(self, member, e=None):
+        """502, with a sentence the page shows as it is."""
+        if e is not None:
+            print("channel %s: %s" % (member["name"], e), flush=True)
+        error = "%s is offline" if e is not None else "%s doesn't accept this PineComm any more. Pair it again"
+        self._send(502, json.dumps({"error": error % member["name"]}).encode(), "application/json")
+
+    def _ch_answer(self, member, status, body):
+        if status == 403:  # our key was removed there; a 403 here would mean the page's token is bad
+            self._ch_down(member)
+        else:
+            self._send(status, body, "application/json")
+
+    def _ch_get(self):
+        found = self._ch_find()
+        if found is None:
+            return
+        cid, member, path, query = found
+        if path.startswith("/media/"):  # no token, like /media/: <img> can't send one
+            self._ch_file(member, os.path.basename(urllib.parse.unquote(path)))
+            return
+        if self.headers.get("X-Pinecomm-Token") != TOKEN:
+            self._send(403, b'{"error":"bad token"}', "application/json")
+            return
+        if path not in ("/status", "/replies"):
+            self._send(404, b"not found", "text/plain")
+            return
+        try:
+            status, body = _box_raw(member, "GET", path + ("?" + query if query else ""))
+            if path == "/status" and status == 200:
+                body = json.dumps(_with_sending(cid, json.loads(body))).encode()
+        except (*BOX_ERRORS, ValueError) as e:
+            self._ch_down(member, e)
+            return
+        self._ch_answer(member, status, body)
+
+    def _ch_file(self, member, name):
+        try:
+            conn = _open_box(member, 30)
+        except BOX_ERRORS as e:
+            self._ch_down(member, e)
+            return
+        try:
+            conn.request("GET", "/media/" + urllib.parse.quote(name))
+            resp = conn.getresponse()
+            length = resp.getheader("Content-Length")
+            if resp.status != 200 or length is None:
+                self._send(404, b"not found", "text/plain")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", resp.getheader("Content-Type", "application/octet-stream"))
+            self.send_header("Content-Length", length)
+            self.send_header("Cache-Control", "max-age=604800")
+            self.end_headers()
+            self.close_connection = True  # unless all of it gets through
+            shutil.copyfileobj(resp, self.wfile, 64 * 1024)
+            self.close_connection = bool(resp.length)  # cut short: hang up, or the phone waits for the rest
+        except BOX_ERRORS as e:
+            self.close_connection = True
+            print("channel %s: file not passed on: %s" % (member["name"], e), flush=True)
+        finally:
+            conn.close()
+
+    def _ch_post(self):
+        found = None
+        if self.headers.get("X-Pinecomm-Token") == TOKEN:
+            found = self._ch_find()
+        else:
+            self._send(403, b'{"error":"bad token"}', "application/json")
+        if found is None:
+            self.close_connection = True  # the body is left unread
+            return
+        cid, member, path, _ = found
+        if path == "/media":
+            self._ch_upload(cid, member)
+            return
+        raw = self._check_token()
+        if raw is None:
+            return
+        if path == "/memory":
+            try:
+                status, body = _box_raw(member, "POST", "/memory", raw)
+            except BOX_ERRORS as e:
+                self._ch_down(member, e)
+                return
+            self._ch_answer(member, status, body)
+        elif path in ("/text", "/push"):
+            if not _start_sending(cid):
+                self._ch_busy(member)
+                return
+            conn = resp = None
+            try:
+                found = self._ch_send(cid, member, raw, path == "/push")
+                if found:
+                    conn, resp = found
+            finally:
+                _stop_sending(cid)  # from here on the member's own busy slot counts
+            if resp is not None:
+                self._ch_pipe(member, conn, resp)
+        else:
+            self._send(404, b"not found", "text/plain")
+
+    def _ch_busy(self, member):
+        self._send(409, json.dumps({"busy": True, "error": "%s is already answering" % member["name"]}).encode(),
+                   "application/json")
+
+    def _ch_send(self, cid, member, raw, is_audio):
+        """Hand a message to the member, even if the phone has gone by now. Returns the open answer
+        stream as (connection, response), or None if this has replied already."""
+        media = self.headers.get("X-Media-Url", "")
+        media = media.removeprefix("/ch/" + cid)
+        if is_audio:
+            try:  # before the slow part: no point transcribing for a box that's off or busy
+                code, status = _box_request(member, "GET", "/status")
+            except BOX_ERRORS as e:
+                self._ch_down(member, e)
+                return None
+            if code != 200:
+                self._ch_down(member, None if code == 403 else OSError("status answered %d" % code))
+                return None
+            if status.get("busy"):
+                self._ch_busy(member)
+                return None
+            ctype = self.headers.get("Content-Type", "")
+            suffix = next(("." + t for t in ("mp4", "ogg", "webm") if t in ctype), ".bin")
+            try:
+                text = transcribe(raw, suffix)
+            except Exception as e:  # noqa: BLE001 - it failed here, so it goes in neither log
+                traceback.print_exc()
+                self._send(500, json.dumps({"error": "transcribe failed: %s" % e}).encode(), "application/json")
+                return None
+            if not text and not media:
+                self._send(200, json.dumps({"transcript": "", "reply": "Didn't catch that — try again."}).encode(), "application/json")
+                return None
+            raw = text.encode() or b" "  # a photo without words; an empty body is refused
+        headers = {"X-Pinecomm-Hub": member["key"], "Content-Type": "text/plain"}
+        if media:
+            headers.update({"X-Media-Url": media, "X-Media-Kind": self.headers.get("X-Media-Kind", "file")})
+        conn = None
+        try:
+            conn = _open_box(member, 90)  # it may shrink a photo before it answers; then it pings every 10s
+            conn.request("POST", "/text", raw, headers)
+            resp = conn.getresponse()
+            if resp.status == 200 and "event-stream" in resp.getheader("Content-Type", ""):
+                return conn, resp
+            status, body = resp.status, resp.read()
+        except BOX_ERRORS as e:
+            if conn is not None:
+                conn.close()
+            self._ch_down(member, e)
+            return None
+        conn.close()
+        self._ch_answer(member, status, body)
+        return None
+
+    def _ch_pipe(self, member, conn, resp):
+        """Pass the answer stream on as it comes. If the phone leaves, stop: the member finishes and
+        records the turn, and the page gets it from /ch/<id>/replies. Never send a turn again."""
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                self.wfile.write(line)
+                if line == b"\n":  # end of an event
+                    self.wfile.flush()
+        except BOX_ERRORS as e:  # either side; the page notices the missing "done"
+            print("channel %s: stream ended early: %s" % (member["name"], e), flush=True)
+        finally:
+            conn.close()
+
+    def _ch_upload(self, cid, member):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        self.close_connection = True  # until the whole body has been read
+        if not 0 < length <= MAX_MEDIA_BYTES:
+            self._send(413 if length > 0 else 400, b'{"error":"too big"}' if length > 0 else b'{"error":"empty body"}', "application/json")
+            return
+        try:
+            conn = _open_box(member, 90)  # iPhone photos are converted there before it answers
+        except BOX_ERRORS as e:
+            self._ch_down(member, e)
+            return
+        body = _BodyReader(self.rfile, length)
+        try:
+            conn.request("POST", "/media", body, {
+                "X-Pinecomm-Hub": member["key"], "Content-Length": str(length),
+                "Content-Type": self.headers.get("Content-Type", "application/octet-stream")})
+            resp = conn.getresponse()
+            status, answer = resp.status, json.loads(resp.read())
+            if status == 200:
+                answer["url"] = "/ch/%s%s" % (cid, answer["url"])
+        except (*BOX_ERRORS, ValueError, KeyError, TypeError) as e:
+            self._ch_down(member, e)
+            return
+        finally:
+            conn.close()
+        self.close_connection = bool(body.left)
+        self._ch_answer(member, status, json.dumps(answer).encode())
+
+    def _hub_members(self):
+        """POST /hub/members {"address", "code", "name"}: pair another PineComm from the page."""
+        raw = self._check_token()
+        if raw is None:
+            return
+        try:
+            body = json.loads(raw)
+            address, code, name = (str(body.get(k) or "").strip() for k in ("address", "code", "name"))
+        except (ValueError, AttributeError):
+            address = code = name = ""
+        if not address or not code:
+            self._send(400, b'{"error":"Fill in the address and the code"}', "application/json")
+            return
+        cid, member, err = add_member(address, code, name)
+        if err:
+            self._send(400, json.dumps({"error": err[:1].upper() + err[1:]}).encode(), "application/json")
+            return
+        self._send(200, json.dumps({"id": cid, "name": member["name"], "box": member["box"]}).encode(), "application/json")
+
     def _unlock(self):
         """POST /unlock {"pin"}."""
         body = self._small_json()
@@ -1533,6 +1776,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             self._send(200, json.dumps(update_status(self.path.endswith("force=1"))).encode(), "application/json")
+        elif self.path == "/channels":
+            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+                self._send(403, b'{"error":"bad token"}', "application/json")
+                return
+            self._send(200, json.dumps({"channels": list_channels()}).encode(), "application/json")
+        elif self.path.startswith("/ch/"):
+            self._ch_get()
         elif self.path == "/hub/whoami":
             if not self._from_hub():
                 self._send(403, b'{"error":"bad key"}', "application/json")
@@ -1583,6 +1833,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/unlock":
             self._unlock()
+        elif self.path.startswith("/ch/"):
+            self._ch_post()
+        elif self.path == "/hub/members":
+            self._hub_members()
         elif self.path == "/hub/pair":
             self._hub_pair()
         elif self.path == "/hub/unpair":
@@ -1712,7 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         ctype = (self.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
         ext, kind = MEDIA_TYPES.get(ctype, (".bin", "file"))
-        tmp = os.path.join(MEDIA_DIR, ".upload.tmp")
+        tmp = os.path.join(MEDIA_DIR, ".upload-%s.tmp" % secrets.token_hex(4))  # a hub may be uploading too
         try:
             remaining = length
             with open(tmp, "wb") as f:
@@ -2451,24 +2705,127 @@ class _BoxConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
 
 
-def _box_request(member, method, path, body=None, timeout=5):
-    """(status, parsed answer) from another PineComm. Raises OSError or HTTPException if it can't be reached."""
+BOX_ERRORS = (OSError, http.client.HTTPException)  # what talking to another PineComm can raise
+
+
+def _open_box(member, wait=5, connect=5):
+    """A connection to another PineComm. wait: seconds of silence allowed once connected."""
     url = urllib.parse.urlsplit(member["base"])
     if url.scheme == "https":
-        conn = _BoxConnection(url.hostname, url.port or 443, member["ip"], timeout)
+        conn = _BoxConnection(url.hostname, url.port or 443, member["ip"], connect)
     else:  # find_box only allows this for 127.0.0.1
-        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
+        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=connect)
+    conn.connect()
+    conn.sock.settimeout(wait)
+    return conn
+
+
+def _box_raw(member, method, path, body=None, wait=5, connect=5):
+    """(status, body) from another PineComm, for short calls."""
+    conn = _open_box(member, wait, connect)
     try:
-        headers = {"X-Pinecomm-Hub": member["key"]} if member.get("key") else {}
-        conn.request(method, path, json.dumps(body or {}) if method == "POST" else None, headers)
+        conn.request(method, path, body, {"X-Pinecomm-Hub": member["key"]} if member.get("key") else {})
         resp = conn.getresponse()
-        try:
-            answer = json.loads(resp.read(1 << 20))
-        except ValueError:
-            answer = None
-        return resp.status, answer if isinstance(answer, dict) else {}
+        return resp.status, resp.read()
     finally:
         conn.close()
+
+
+def _box_request(member, method, path, body=None, timeout=5, connect=5):
+    """(status, parsed answer) from another PineComm. Raises one of BOX_ERRORS if it can't be reached."""
+    status, raw = _box_raw(member, method, path, json.dumps(body or {}) if method == "POST" else None, timeout, connect)
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        answer = None
+    return status, answer if isinstance(answer, dict) else {}
+
+
+# --- channels (v2.33): the page reaches a member at /ch/<id>/..., and GET /channels says how they all are ---
+CHANNELS_FRESH_S = 3
+CHANNEL_WAIT_S = 2.5
+_channels_lock = threading.Lock()
+_channels_seen = {"at": -1e9, "members": None, "states": {}}
+_sending = {}   # channel id -> when a message for it came in: busy here until the member has it
+_sending_lock = threading.Lock()
+
+
+def _members_or_none():
+    """For the running server: a damaged members.json means no other channels, not an error on every request."""
+    try:
+        return _load_members()
+    except (OSError, ValueError) as e:
+        print("members.json can't be read: %s" % e, flush=True)
+        return {}
+
+
+def _start_sending(cid):
+    """Take the channel until the member has the message. False if another message is on its way."""
+    with _sending_lock:
+        if cid in _sending:
+            return False
+        _sending[cid] = time.time()
+        return True
+
+
+def _stop_sending(cid):
+    with _sending_lock:
+        _sending.pop(cid, None)
+    _channels_seen["at"] = -1e9  # that list was made before the member got the message
+
+
+def _with_sending(cid, status):
+    """A member's /status, busy too while a message for it is still being transcribed here."""
+    started = _sending.get(cid)
+    if started is None or status.get("busy"):
+        return status
+    return {**status, "busy": True, "started": started, "elapsed": round(time.time() - started, 1), "phase": "decoding"}
+
+
+def _member_state(member):
+    try:
+        code, status = _box_request(member, "GET", "/status", timeout=CHANNEL_WAIT_S, connect=CHANNEL_WAIT_S)
+    except BOX_ERRORS:
+        return None
+    return status if code == 200 else None
+
+
+def list_channels():
+    """Every channel and how it is doing. Channel 1 is this computer."""
+    members = _members_or_none()
+    with _channels_lock:  # pages asking at the same time share one round of calls
+        seen = _channels_seen
+        if seen["members"] != members or time.monotonic() - seen["at"] > CHANNELS_FRESH_S:
+            states = {}
+            if members:
+                with ThreadPoolExecutor(min(16, len(members))) as pool:
+                    states = dict(zip(members, pool.map(_member_state, members.values())))
+            seen.update(at=time.monotonic(), members=members, states=states)
+        states = seen["states"]
+
+    def item(cid, name, box, base, status):
+        status = _with_sending(cid, status) if status else {}
+        return {"id": cid, "name": name, "box": box, "local": cid == "1", "online": bool(status),
+                # The page keeps each log under this, so a new box that gets an old number starts clean.
+                "uid": _sha256(base)[:8] if base else "",
+                "busy": bool(status.get("busy")), "phase": status.get("phase", ""),
+                "asking": status.get("asking") or "", "memory": status.get("memory") or ""}
+    return [item("1", CHANNEL_NAME, BOX_NAME, "", {**_busy_snapshot(), "memory": memory_mode, "asking": _question_open()})] + [
+        item(cid, m["name"], m["box"], m["base"], states.get(cid)) for cid, m in sorted(members.items(), key=lambda x: int(x[0]))]
+
+
+class _BodyReader:
+    """The rest of a request's body as a file, for passing an upload on without holding it in memory."""
+
+    def __init__(self, f, length):
+        self.f, self.left = f, length
+
+    def read(self, n=65536):
+        chunk = self.f.read(min(n, self.left)) if self.left else b""
+        if self.left and not chunk:
+            raise ConnectionAbortedError("the phone stopped uploading")
+        self.left -= len(chunk)
+        return chunk
 
 
 def find_box(address):
@@ -2498,8 +2855,21 @@ def _drop_key(member):
     """Tell a box to forget our key. True if it did."""
     try:
         return _box_request(member, "POST", "/hub/unpair")[0] == 200
-    except (OSError, http.client.HTTPException):
+    except BOX_ERRORS:
         return False
+
+
+_members_lock = threading.Lock()
+
+
+def _keep_member(box, member):
+    members = _load_members()
+    old = next((i for i, m in members.items() if m["base"] == box["base"]), None)
+    if old:  # paired again: same channel, new key
+        _drop_key(members[old])
+    new_id = old or str(next(n for n in range(2, 1000) if str(n) not in members))
+    _write_private(MEMBERS_FILE, {**members, new_id: member})
+    return new_id
 
 
 def add_member(address, code, name=""):
@@ -2509,7 +2879,7 @@ def add_member(address, code, name=""):
         return None, None, err
     try:
         status, got = _box_request(box, "POST", "/hub/pair", {"code": code, "hub": BOX_NAME}, timeout=15)
-    except (OSError, http.client.HTTPException) as e:
+    except BOX_ERRORS as e:
         return None, None, "can't reach PineComm at %s (%s)" % (box["base"], e)
     if status == 404:
         return None, None, "the PineComm there is too old to be paired. Update it first"
@@ -2518,12 +2888,8 @@ def add_member(address, code, name=""):
     member = {"name": _clean_name(name or got.get("name"), "Hermie"), "box": _clean_name(got.get("box"), "?"),
               **box, "key": got["key"], "added": time.strftime("%Y-%m-%d %H:%M")}
     try:
-        members = _load_members()
-        old = next((i for i, m in members.items() if m["base"] == box["base"]), None)
-        if old:  # paired again: same channel, new key
-            _drop_key(members[old])
-        new_id = old or str(next(n for n in range(2, 1000) if str(n) not in members))
-        _write_private(MEMBERS_FILE, {**members, new_id: member})
+        with _members_lock:
+            new_id = _keep_member(box, member)
     except (OSError, ValueError) as e:
         _drop_key(member)
         return None, None, "can't save members.json (%s)" % e
@@ -2552,7 +2918,7 @@ def boxes(args):
             code, who = _box_request(m, "GET", "/hub/whoami")
             state = {200: "online, %s" % who.get("version"),
                      403: "refused our key. Pair it again"}.get(code, "answered with error %d" % code)
-        except (OSError, http.client.HTTPException) as e:
+        except BOX_ERRORS as e:
             code, state = 0, "offline (%s)" % e
         down += code != 200
         print("%s  %s on %s: %s" % (i, m["name"], m["box"], state))
