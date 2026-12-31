@@ -11,12 +11,15 @@ import base64
 import errno
 import hashlib
 import html
+import importlib
+import importlib.util
 import json
 import os
 import queue
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1419,6 +1422,303 @@ class Handler(BaseHTTPRequestHandler):
         # job thread finishes the brain call and records the reply either way
 
 
+# --- doctor (v2.23): `server.py doctor` checks the whole setup and says how to fix it.
+# Each check returns (status, message, fix), status being ok | warn | fail | skip. To add
+# one, write the function and list it in CHECKS. Checks only read: they create nothing. ---
+TESTED_PYTHONS = ((3, 12), (3, 13))
+SERVICE = "pinecomm"
+_START_HINT = "systemctl --user restart %s, or run it by hand: .venv/bin/python server.py" % SERVICE
+
+
+def _run(*cmd):
+    """(exit code, stdout, stderr). A missing or stuck program is a failure, not a crash."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return p.returncode, p.stdout, p.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def _mode_check(path, name):
+    mode = os.stat(path).st_mode & 0o777
+    if mode & 0o077:
+        return "warn", "%s can be read by other users of this computer (mode %o)" % (name, mode), "chmod 600 " + name
+    return "ok", "%s is there and private" % name, ""
+
+
+def _check_python(quick):
+    v = sys.version_info[:2]
+    name = "Python %d.%d" % v
+    if v < (3, 10):
+        return "warn", name + " is older than PineComm supports", "Install Python 3.10 or newer, then run ./install.sh"
+    if v > TESTED_PYTHONS[-1]:
+        return "warn", name + " is newer than the versions PineComm was tested with", ""
+    return "ok", name, ""
+
+
+def _check_packages(quick):
+    fix = "./install.sh"
+    if sys.prefix == sys.base_prefix:
+        return "fail", "not running from PineComm's own Python (.venv)", "Run it as: .venv/bin/python server.py doctor"
+    if os.environ.get("PYTHONPATH"):
+        fix = "PYTHONPATH is set in this terminal and may be the cause: run `unset PYTHONPATH` and try again"
+    for name in ("faster_whisper", "edge_tts", "numpy"):
+        try:
+            if not quick:
+                importlib.import_module(name)
+            elif importlib.util.find_spec(name) is None:
+                raise ImportError("not installed")
+        except Exception as e:  # noqa: BLE001 - a broken package can raise anything
+            reason = (str(e).strip().splitlines() or [type(e).__name__])[0]
+            return "fail", "Python package %s doesn't load (%s)" % (name, reason), fix
+    return "ok", "Python packages are installed", ""
+
+
+def _check_ffmpeg(quick):
+    code, _, err = _run("ffmpeg", "-version")
+    if code:
+        return "fail", "ffmpeg doesn't run (%s)" % err[:200], "Install it, for example: sudo apt install ffmpeg"
+    return "ok", "ffmpeg runs", ""
+
+
+def _check_config(quick):
+    path = os.path.join(APP_DIR, "config.env")
+    if not os.path.exists(path):
+        return "warn", "no config.env, so the defaults are in use", "cp config.env.example config.env && chmod 600 config.env"
+    return _mode_check(path, "config.env")
+
+
+def _check_assistant(quick):
+    code, message = check_assistant()
+    fix = {
+        "ok": "",
+        "unreachable": "Start your assistant (for Hermes, its API server), or correct PINECOMM_API_BASE in config.env",
+        "bad_key": "Set PINECOMM_API_KEY in config.env to your assistant's key (for Hermes, API_SERVER_KEY in ~/.hermes/.env)",
+        "no_model": "Set PINECOMM_MODEL in config.env to a model from the list",
+        "not_openai": "Correct PINECOMM_API_BASE in config.env. Leave off any /v1 at the end: PineComm adds it",
+    }[code]
+    return "ok" if code == "ok" else "fail", message, fix
+
+
+def _check_whisper(quick):
+    if quick:
+        return "skip", "speech model not checked (--quick)", ""
+    missing = ("warn", "speech model %s isn't downloaded yet, so the first start or voice message will be slow" % WHISPER_MODEL,
+               "It downloads by itself when PineComm starts")
+    try:
+        from faster_whisper.utils import download_model
+        path = WHISPER_MODEL if os.path.isdir(WHISPER_MODEL) else download_model(WHISPER_MODEL, local_files_only=True)
+    except ImportError:
+        return "skip", "speech model not checked: the Python packages don't load", ""
+    except ValueError as e:
+        return "fail", "PINECOMM_WHISPER_MODEL: %s" % e, "Use tiny, base, small or medium in config.env"
+    except Exception:  # noqa: BLE001 - not in the cache
+        return missing
+    if not os.path.exists(os.path.join(path, "model.bin")):
+        return missing
+    return "ok", "speech model %s is downloaded" % WHISPER_MODEL, ""
+
+
+def _check_token(quick):
+    if not os.path.exists(TOKEN_FILE):
+        return "warn", "no token.txt yet", "It's made the first time PineComm starts"
+    return _mode_check(TOKEN_FILE, "token.txt")
+
+
+def _check_running(quick):
+    base = "http://%s:%d" % (BIND_HOST, BIND_PORT)
+    try:
+        with urllib.request.urlopen(base + "/", timeout=5) as resp:
+            page = resp.read(1 << 20).decode("utf-8", "replace")
+        with urllib.request.urlopen(base + "/health", timeout=5) as resp:
+            healthy = json.load(resp).get("ok") is True
+    except urllib.error.URLError as e:
+        if not isinstance(e, urllib.error.HTTPError):
+            return "fail", "PineComm isn't running on port %d" % BIND_PORT, _START_HINT
+        page, healthy = "", False
+    except Exception:  # noqa: BLE001 - whatever is there doesn't speak like PineComm
+        page, healthy = "", False
+    version = page_version(page)
+    if not (healthy and version):
+        return "fail", "something other than PineComm is using port %d" % BIND_PORT, "Stop it, or set another PINECOMM_PORT in config.env"
+    if version != VERSION:
+        return "warn", "PineComm %s is running but the files here are %s" % (version, VERSION), "systemctl --user restart " + SERVICE
+    return "ok", "PineComm %s is running on port %d" % (version, BIND_PORT), ""
+
+
+def service_info():
+    """What systemd knows about the PineComm unit, or None without a systemd user session."""
+    code, out, _ = _run("systemctl", "--user", "show", SERVICE,
+                        "-p", "LoadState,ActiveState,UnitFileState,WorkingDirectory,FragmentPath")
+    info = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if code or "LoadState" not in info:
+        return None
+    # systemd writes "!/dir" for "-/dir" (missing folder allowed)
+    folder = info.get("WorkingDirectory", "").lstrip("!")
+    info["here"] = bool(folder) and os.path.realpath(folder) == os.path.realpath(APP_DIR)
+    return info
+
+
+def _check_service(quick):
+    if not sys.platform.startswith("linux") or not shutil.which("systemctl"):
+        return "skip", "no systemd here, so no background service to check", ""
+    info = service_info()
+    if info is None:
+        return "warn", "can't reach your systemd user session", "Log in to this computer directly (not with su or sudo) and try again"
+    if info["LoadState"] == "not-found":
+        return "warn", "no background service, so PineComm stops when you close its terminal", "./install.sh"
+    if not info["here"]:
+        return "fail", "the background service runs another folder: %s" % (info.get("WorkingDirectory") or "none set"), "Run ./install.sh here to point it at this folder"
+    if info["ActiveState"] != "active":
+        return "fail", "the background service is %s" % info["ActiveState"], "journalctl --user -u %s -n 20 shows why. Then: systemctl --user restart %s" % (SERVICE, SERVICE)
+    if info.get("UnitFileState") != "enabled":
+        return "warn", "the background service won't start by itself after a reboot", "systemctl --user enable " + SERVICE
+    return "ok", "background service is running and starts by itself", ""
+
+
+def _check_linger(quick):
+    if not shutil.which("loginctl") or not service_info():
+        return "skip", "logout behaviour not checked: no systemd user session", ""
+    code, out, _ = _run("loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value")
+    if code or out.strip() != "yes":
+        return "warn", "PineComm stops when you log out of this computer", "loginctl enable-linger"
+    return "ok", "PineComm keeps running after you log out", ""
+
+
+def _tailscale_json(*args):
+    """(parsed output, "") or (None, why not)."""
+    code, out, err = _run("tailscale", *args, "--json")
+    if code:
+        return None, err or "tailscale failed"
+    try:
+        found = json.loads(out or "{}")
+        return (found, "") if isinstance(found, dict) else (None, "unexpected output from tailscale")
+    except ValueError:
+        return None, "unexpected output from tailscale"
+
+
+def _is_us(target):
+    """Does this proxy target ("http://127.0.0.1:8790", "127.0.0.1:8790") point at PineComm?"""
+    try:
+        url = urllib.parse.urlsplit(target if "://" in target else "//" + target)
+        return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == BIND_PORT
+    except ValueError:
+        return False
+
+
+def tailscale_shares():
+    """({https port: "ours" | "public" | "other"}, "") or (None, why not). "public" is PineComm
+    behind Funnel. Any port the serve config uses for something else is "other"."""
+    config, err = _tailscale_json("serve", "status")
+    if config is None:
+        return None, err
+    shares = {}
+    try:
+        # A `tailscale serve` left running in a terminal is listed under Foreground.
+        for part in [config, *(config.get("Foreground") or {}).values()]:
+            funnel = {int(k.rsplit(":", 1)[1]) for k, on in (part.get("AllowFunnel") or {}).items() if on}
+            for port, tcp in (part.get("TCP") or {}).items():
+                port, ours = int(port), _is_us(tcp.get("TCPForward") or "")
+                shares[port] = "public" if ours and port in funnel else "other"
+            for key, web in (part.get("Web") or {}).items():
+                port = int(key.rsplit(":", 1)[1])
+                paths = {path: _is_us(h.get("Proxy") or "") for path, h in (web.get("Handlers") or {}).items()}
+                https = ((part.get("TCP") or {}).get(str(port)) or {}).get("HTTPS")
+                if any(paths.values()) and port in funnel:
+                    shares[port] = "public"
+                elif paths.get("/") and https:
+                    shares[port] = "ours"
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None, "unexpected output from tailscale"
+    return shares, ""
+
+
+def phone_link():
+    """https address of this PineComm on the tailnet, or ""."""
+    status, _ = _tailscale_json("status")
+    shares, _ = tailscale_shares()
+    ports = sorted(p for p, kind in (shares or {}).items() if kind == "ours")
+    try:
+        name = status["Self"]["DNSName"].rstrip(".")
+    except (AttributeError, KeyError, TypeError):
+        name = ""
+    if not (name and ports):
+        return ""
+    return "https://%s%s" % (name, "" if ports[0] == 443 else ":%d" % ports[0])
+
+
+def _check_tailscale(quick):
+    if not shutil.which("tailscale"):
+        return "fail", "Tailscale isn't installed, so your phone can't reach PineComm", "https://tailscale.com/download"
+    status, err = _tailscale_json("status")
+    if status is None:
+        return "warn", "can't read Tailscale's status (%s)" % err, "tailscale status"
+    if status.get("BackendState") != "Running":
+        return "fail", "Tailscale isn't connected (%s)" % status.get("BackendState"), "sudo tailscale up"
+    shares, err = tailscale_shares()
+    if shares is None:
+        return "warn", "can't read what Tailscale is sharing (%s)" % err, "sudo tailscale set --operator=$USER, then run doctor again"
+    public = [p for p, kind in shares.items() if kind == "public"]
+    if public:
+        return "fail", "PINECOMM IS ON THE PUBLIC INTERNET: Tailscale Funnel is on for port %d. PineComm must never be public" % public[0], "tailscale funnel --https=%d off" % public[0]
+    if "ours" not in shares.values():
+        return "fail", "PineComm isn't shared with your Tailscale devices", "tailscale serve --bg --https=8447 http://127.0.0.1:%d" % BIND_PORT
+    return "ok", "shared with your Tailscale devices only", ""
+
+
+def _check_recall(quick):
+    url = urllib.parse.urlsplit(RECALL_URL)
+    try:
+        port = url.port or (443 if url.scheme == "https" else 80)
+        with socket.create_connection((url.hostname, port), timeout=3):
+            return "ok", "long-term memory search is reachable", ""
+    except (OSError, ValueError, TypeError):
+        return "warn", "long-term memory search (Hindsight) isn't running. It's optional: deep memory works without it", ""
+
+
+CHECKS = (
+    ("python", _check_python), ("packages", _check_packages), ("ffmpeg", _check_ffmpeg),
+    ("config", _check_config), ("assistant", _check_assistant), ("whisper", _check_whisper),
+    ("token", _check_token), ("running", _check_running), ("service", _check_service),
+    ("linger", _check_linger), ("tailscale", _check_tailscale), ("recall", _check_recall),
+)
+
+
+def doctor(args):
+    """Run every check. Exit code 1 if any failed. PINECOMM_DOCTOR_SKIP=id,id leaves some out."""
+    unknown = set(args) - {"--json", "--quick"}
+    if unknown:
+        print("doctor takes --json and --quick, not %s" % " ".join(sorted(unknown)), file=sys.stderr)
+        return 2
+    as_json, quick = "--json" in args, "--quick" in args
+    skip = {s.strip() for s in os.environ.get("PINECOMM_DOCTOR_SKIP", "").split(",")}
+    results = []
+    if not as_json:
+        print("PineComm %s in %s\n" % (VERSION, APP_DIR))
+    for check_id, check in CHECKS:
+        if check_id in skip:
+            status, message, fix = "skip", "%s not checked" % check_id, ""
+        else:
+            try:
+                status, message, fix = check(quick)
+            except Exception as e:  # noqa: BLE001 - doctor reports problems, it never becomes one
+                status, message, fix = "warn", "%s check didn't work (%s: %s)" % (check_id, type(e).__name__, e), ""
+        results.append({"id": check_id, "status": status, "message": message, "fix": fix})
+        if not as_json:
+            print("%-5s %s" % ("FAIL" if status == "fail" else status, message), flush=True)
+            if fix:
+                print("      fix: %s" % fix, flush=True)
+    failed = sum(r["status"] == "fail" for r in results)
+    if as_json:
+        print(json.dumps(results, indent=1))
+        return 1 if failed else 0
+    link = "" if "tailscale" in skip else phone_link()
+    print("\n%s" % ("%d thing%s to fix." % (failed, "" if failed == 1 else "s") if failed else "Nothing is broken."))
+    if link:
+        print("On your phone: %s\nSiri guide:    %s/guide" % (link, link))
+    return 1 if failed else 0
+
+
 def _log_assistant():
     code, message = check_assistant()
     print("assistant check: %s: %s" % ("OK" if code == "ok" else "PROBLEM", message), flush=True)
@@ -1458,5 +1758,20 @@ def serve():
         pass
 
 
+COMMANDS = {"doctor": doctor}  # server.py <name> [args]: each returns an exit code
+
+
+def main(argv):
+    if not argv:
+        return serve()
+    if argv[0] in COMMANDS:
+        return COMMANDS[argv[0]](argv[1:])
+    wants_help = argv[0] in ("-h", "--help", "help")
+    print("Usage: server.py                             start PineComm\n"
+          "       server.py doctor [--json] [--quick]   check the setup and say how to fix it",
+          file=sys.stdout if wants_help else sys.stderr)
+    return 0 if wants_help else 2
+
+
 if __name__ == "__main__":
-    serve()
+    sys.exit(main(sys.argv[1:]))

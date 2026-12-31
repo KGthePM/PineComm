@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.22)
+# PineComm — walkie-talkie radio (v2.23)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -40,6 +40,10 @@ Tailnet-only. Never funnel it; never expose ports.
   threads: `check_assistant()` logs one line, and the speech model loads (`PINECOMM_WHISPER_WARM=0` turns that off,
   `PINECOMM_WHISPER_MODEL` picks the model). Importing server.py must stay free of side effects: put startup work in `serve()`.
   `check_assistant()` lists `/v1/models`. Never test the assistant with a chat completion: it runs a real turn.
+- Doctor (v2.23): `.venv/bin/python server.py doctor [--json] [--quick]`, exit 1 if anything failed. To add a check, write
+  `_check_x(quick)` returning `(status, message, fix)` and list it in `CHECKS`. Checks only read, and never print the key or token.
+  `PINECOMM_DOCTOR_SKIP=service,tailscale` leaves checks out. New subcommands go in `COMMANDS`.
+- A terminal opened by Hermes exports `PYTHONPATH`, which breaks this venv's numpy: `unset PYTHONPATH` before running things by hand.
 - `tests/fake_api.py` (v2.22) — stand-in assistant: `python3 tests/fake_api.py --port 9642 --key test`. Test in a copy of the
   repo with an empty `HOME` and its own `PINECOMM_PORT`, never against the live files.
 - `token.txt` — auth token; all mutating endpoints use `X-Pinecomm-Token` header.
@@ -50,6 +54,7 @@ systemctl --user restart pinecomm          # REQUIRED after any file edit
 systemctl --user status pinecomm
 journalctl --user -u pinecomm -o cat       # request log + errors
 curl -s http://127.0.0.1:8790/health
+.venv/bin/python server.py doctor         # checks everything, says how to fix it
 curl -sk --resolve <host>:8447:<tailnet-ip> \
   https://<host>:8447/health   # box can't reach its own ts.net name
 ```

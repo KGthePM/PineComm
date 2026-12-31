@@ -54,6 +54,8 @@ systemctl --user enable --now pinecomm
 loginctl enable-linger    # keep running after you log out
 ```
 
+Something wrong? Run `.venv/bin/python server.py doctor`.
+
 ## Settings
 
 - **`config.env`**: API address, model, key, your name and port. See [`config.env.example`](config.env.example).
