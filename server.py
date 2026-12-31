@@ -134,6 +134,7 @@ LOCAL_BASE = os.environ.get("PINECOMM_LOCAL_BASE", "http://127.0.0.1:11434")
 # list: one model, or several separated by commas. Only installed ones are shown.
 _KNOWN_LOCAL = {
     "gemma4:e2b": ("Gemma E2B", "Best all-round"),
+    "qwen3.5:4b": ("Qwen 3.5 4B", "Sharpest answers, same speed"),
     "phi4-mini:latest": ("Phi Mini", "Fastest. Can sound like it did something it can't"),
     "gemma4:e4b": ("Gemma E4B", "Bigger and slower"),
 }
