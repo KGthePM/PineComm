@@ -125,6 +125,14 @@ for _path in () if API_KEY else (os.path.expanduser("~/.hermes/.env"),):
     except OSError:
         pass
 
+# Local brain (v2.27): an optional chat-only fallback model served by Ollama on
+# this box (OpenAI-compatible endpoint, /v1). Chosen per transmission with the
+# X-Pinecomm-Brain: local header (the page's Hermie/Local toggle). No tools, no
+# long-term memory, no vision.
+LOCAL_BASE = os.environ.get("PINECOMM_LOCAL_BASE", "http://127.0.0.1:11434")
+LOCAL_MODEL = os.environ.get("PINECOMM_LOCAL_MODEL", "qwen3.5:2b")
+LOCAL_HISTORY = 12  # messages it gets: a long conversation takes a CPU too long to read
+
 CHAT_TIMEOUT_S = 110
 CHECK_TIMEOUT_S = 5
 
@@ -158,8 +166,25 @@ def check_assistant():
     return "ok", "the assistant at %s answered and knows the model %s" % (API_BASE, API_MODEL)
 
 
-def _plain_error(e):
+def check_local():
+    """Can the local model answer? Returns (ok, message). Lists models only, never loads one."""
+    try:
+        with urllib.request.urlopen(LOCAL_BASE + "/v1/models", timeout=CHECK_TIMEOUT_S) as resp:
+            models = [str(m["id"]) for m in json.load(resp)["data"] or ()]
+    except Exception as e:  # noqa: BLE001 - it's optional, so every reason is the same to us
+        return False, "no local model at %s (%s)" % (LOCAL_BASE, getattr(e, "reason", e))
+    if LOCAL_MODEL not in models:
+        return False, 'the local model "%s" isn\'t installed at %s' % (LOCAL_MODEL, LOCAL_BASE)
+    return True, "the local model %s is ready" % LOCAL_MODEL
+
+
+def _plain_error(e, local=False):
     """A failed turn's reason, in words for the page."""
+    if local:
+        if isinstance(e, urllib.error.HTTPError):
+            return "the local model %s gave an error (HTTP %d)" % (LOCAL_MODEL, e.code)
+        if isinstance(e, urllib.error.URLError):
+            return "can't reach the local model at %s. Is Ollama running?" % LOCAL_BASE
     if isinstance(e, urllib.error.HTTPError):
         if e.code in (401, 403):
             return "your assistant rejected the API key"
@@ -192,6 +217,23 @@ def _load_prompt():
 
 
 SYSTEM_PROMPT = _load_prompt()
+
+# The local fallback model (v2.27) gets its own prompt: the radio voice, none of
+# Hermie's powers — a local model that promises tools it doesn't have would
+# promise actions it can't take.
+LOCAL_SYSTEM = (
+    "You are the local fallback voice on the user's walkie-talkie radio, "
+    "running directly on the radio box. You can only talk: you have no tools, "
+    "cannot act on anything, and remember only this conversation. Reply in at "
+    "most 3 short conversational sentences, spoken style. No markdown, no "
+    "emoji, and don't end with an offer or a question. The text may be a voice "
+    "transcript with small errors; infer intent generously. "
+    "Hermie is the full assistant, and earlier replies may be Hermie's. If you are "
+    "asked to do something (send, call, remind, look up, check), say you can't "
+    "from here and to switch back to Hermie. Never say you did it or will do it. "
+    "Otherwise just answer, without mentioning Hermie."
+)
+_MEDIA_NOTE = re.compile(r"\n\[[^\n]* attached a [^\n]*\]$")  # what _media_headers adds
 
 WHISPER_MODEL = os.environ.get("PINECOMM_WHISPER_MODEL") or "base"
 WHISPER_WARM = os.environ.get("PINECOMM_WHISPER_WARM", "1") != "0"
@@ -482,36 +524,57 @@ def transcribe(raw: bytes, suffix: str) -> str:
         return " ".join(s.text for s in segments).strip()
 
 
-def chat_stream(text, image_b64=None, on_tool=None):
-    """Yield reply deltas from the api_server (OpenAI SSE streaming).
+def chat_stream(text, image_b64=None, on_tool=None, local=False):
+    """Yield reply deltas from the brain (OpenAI SSE streaming).
     image_b64: optional base64 JPEG — sent as a vision part so the brain sees it.
     on_tool: called with the tool name each time the brain starts a tool (hermes.tool.progress).
+    local=True: the chat-only fallback model on this box (Ollama), not Hermie.
     The conversation keeps only a text stub so old turns don't replay megabytes of base64."""
     _roll_convo()
     # No "[PineComm]" tag on messages: Hermes searches its memory with this exact
     # text, and a tag makes every recall come back about PineComm itself.
     stored = text + (" [photo attached]" if image_b64 else "")
-    messages = ([{"role": "system", "content": convo["system"]}] + convo["messages"]
+    system = LOCAL_SYSTEM if local else convo["system"]
+    messages = ([{"role": "system", "content": system}] + convo["messages"]
                 + [{"role": "user", "content": stored}])
-    memories = _recall(text) if memory_mode == "deep" else ""
-    messages[-1]["content"] += memories  # this request only; never kept in the conversation
-    if image_b64:
-        messages[-1] = {"role": "user", "content": [
-            {"type": "text", "text": text + memories},
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
-        ]}
-    body = json.dumps({
-        "model": API_MODEL,
-        "messages": messages,
-        "stream": True,
-    }).encode()
-    req = urllib.request.Request(
-        API_BASE + "/v1/chat/completions", data=body, method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + API_KEY,
-        },
-    )
+    if local:
+        # The notes about attachments promise a photo or tools this model doesn't have.
+        messages = messages[:1] + [
+            {**m, "content": _MEDIA_NOTE.sub("\n[sent an attachment you can't open]", m["content"])}
+            for m in messages[1:][-LOCAL_HISTORY - 1:]]
+        payload = {
+            "model": LOCAL_MODEL,
+            "messages": messages,
+            "stream": True,
+            # Or a thinking model spends a minute on `reasoning` and `content` stays empty.
+            # Ollama's own "think": false is ignored on /v1.
+            "reasoning_effort": "none",
+        }
+        req = urllib.request.Request(
+            LOCAL_BASE + "/v1/chat/completions", data=json.dumps(payload).encode(),
+            method="POST", headers={"Content-Type": "application/json"},
+        )
+    else:
+        memories = _recall(text) if memory_mode == "deep" else ""
+        messages[-1]["content"] += memories  # this request only; never kept in the conversation
+        if image_b64:
+            messages[-1] = {"role": "user", "content": [
+                {"type": "text", "text": text + memories},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
+            ]}
+        payload = {
+            "model": API_MODEL,
+            "messages": messages,
+            "stream": True,
+        }
+        req = urllib.request.Request(
+            API_BASE + "/v1/chat/completions", data=json.dumps(payload).encode(),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + API_KEY,
+            },
+        )
     reply = ""
     event_name = ""
     with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT_S) as resp:
@@ -698,11 +761,12 @@ class TurnJob:
     answer for the page to sync later. Takes over a slot from _claim_slot
     and always releases it."""
 
-    def __init__(self, state, text, image_b64=None, bye=False):
+    def __init__(self, state, text, image_b64=None, bye=False, local=False):
         self.id = secrets.token_hex(8)
         self.text = text
         self.bye = bye  # tells the Shortcut loop to end after this reply
         self.image_b64 = image_b64
+        self.local = local  # v2.27: the chat-only local model instead of Hermie
         self.reply = ""
         self.error = None
         self.asking = ""  # the question the reply ends with, if any
@@ -781,11 +845,13 @@ class TurnJob:
             self.deltas.put(self.reply)
             _record_reply(self.text, self.reply, self.id)
             return
+        brain = {"brain": "local"} if self.local else {}
         ack_timer = threading.Timer(ACK_AFTER_S, self._ack)
         ack_timer.daemon = True
         ack_timer.start()
         try:
-            for delta in chat_stream(self.text, image_b64=self.image_b64, on_tool=self._on_tool):
+            for delta in chat_stream(self.text, image_b64=self.image_b64,
+                                     on_tool=self._on_tool, local=self.local):
                 if not self.reply:  # first token: brain started answering
                     self._state["phase"] = "responding"
                 with self._ack_lock:  # an ack can never land after the answer starts
@@ -794,25 +860,26 @@ class TurnJob:
             if not self.reply:
                 raise RuntimeError("empty reply")
         except Exception as e:  # noqa: BLE001
-            self.error = _plain_error(e)
+            self.error = _plain_error(e, self.local)
             print("turn %s failed:" % self.id, flush=True)
             traceback.print_exc()
             _remember_turn(self.text, (self.reply + " [cut off]") if self.reply
                            else "[no answer got through]", bool(self.image_b64))
             if self.reply:
                 _record_reply(self.text, self.reply + " ⌁ (cut off)", self.id,
-                              error=self.error, partial=True)
+                              error=self.error, partial=True, **brain)
             else:
                 _record_reply(self.text, "⌁ brain didn't answer: %s" % self.error,
-                              self.id, error=self.error)
+                              self.id, error=self.error, **brain)
             return
         finally:
             ack_timer.cancel()
         spoken = self.spoken()  # without work notes, for the next recap
-        self.asking = _asks(spoken)
-        _remember_turn(self.text, self.reply, bool(self.image_b64), self.asking)
+        # The local model asks to be chatty: that must not flash the page or replace Hermie's open question.
+        self.asking = "" if self.local else _asks(spoken)
+        _remember_turn(self.text, self.reply, bool(self.image_b64), None if self.local else self.asking)
         _record_reply(self.text, self.reply, self.id,
-                      **({"spoken": spoken} if spoken != self.reply.strip() else {}))
+                      **brain, **({"spoken": spoken} if spoken != self.reply.strip() else {}))
         _dup_count_up(self.text)
 
 
@@ -868,7 +935,12 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self._send(404, b"not found", "text/plain")
 
-    def _ask_start(self, text):
+    def _wants_local(self):
+        """v2.27: X-Pinecomm-Brain: local (the page's Hermie/Local toggle)
+        routes this transmission to the chat-only local model."""
+        return self.headers.get("X-Pinecomm-Brain", "").strip().lower() == "local"
+
+    def _ask_start(self, text, local=False):
         """Shared by GET/POST /ask: validate, start a TurnJob, return {"id"}
         immediately. The job runs to completion in its own thread; GET
         /reply?id=... reports pending/done. A failed brain call still ends
@@ -891,7 +963,7 @@ class Handler(BaseHTTPRequestHandler):
                 "Channel's busy, I'm still on the last one. Give me a moment and try again.")))
             return
         try:
-            job = TurnJob(slot, text, bye=norm.endswith("over and out"))
+            job = TurnJob(slot, text, bye=norm.endswith("over and out"), local=local)
         except Exception:
             _release_slot(slot)
             raise
@@ -1037,7 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
             if token != TOKEN:
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
-            self._ask_start(qs.get("text", [""])[0])
+            self._ask_start(qs.get("text", [""])[0],
+                            local=qs.get("brain", [""])[0].strip().lower() == "local")
         elif self.path.startswith("/reply"):
             # GET /reply?id=...&token=... (v2.5): poll an /ask job.
             # -> {"status":"pending"} or {"status":"done","reply": "..."}
@@ -1119,6 +1192,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_file(fp)
             else:
                 self._send(404, b"not found", "text/plain")
+        elif self.path == "/local":  # v2.27: does this server have a local model? (shows the page's button)
+            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+                self._send(403, b'{"error":"bad token"}', "application/json")
+                return
+            self._send(200, json.dumps({"ok": check_local()[0]}).encode(), "application/json")
         elif self.path == "/status":
             # Server-truth busy indicator (v2.1): is a turn in flight right now?
             if self.headers.get("X-Pinecomm-Token") != TOKEN:
@@ -1190,7 +1268,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not text:
                     self._send(200, json.dumps({"transcript": "", "reply": "Didn't catch that — try again."}).encode(), "application/json")
                     return
-                job = TurnJob(slot, text, image_b64=image_b64)
+                job = TurnJob(slot, text, image_b64=image_b64, local=self._wants_local())
             finally:
                 if job is None:
                     _release_slot(slot)
@@ -1213,7 +1291,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not text:
                     self._send(200, b'{"reply":"empty note"}', "application/json")
                     return
-                job = TurnJob(slot, text, image_b64=image_b64)
+                job = TurnJob(slot, text, image_b64=image_b64, local=self._wants_local())
             finally:
                 if job is None:
                     _release_slot(slot)
@@ -1229,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
                 text = (payload.get("text") if isinstance(payload, dict) else str(payload)).strip()
             except json.JSONDecodeError:
                 text = raw.decode("utf-8", "replace").strip()
-            self._ask_start(text)
+            self._ask_start(text, local=self._wants_local())
         elif self.path == "/memory":
             raw = self._check_token()
             if raw is None:
@@ -1688,11 +1766,19 @@ def _check_recall(quick):
         return "warn", "long-term memory search (Hindsight) isn't running. It's optional: deep memory works without it", ""
 
 
+def _check_local(quick):
+    ok, message = check_local()
+    if ok:
+        return "ok", message, ""
+    return "skip", message + ". It's optional: the page hides its Hermie/Local button without one", ""
+
+
 CHECKS = (
     ("python", _check_python), ("packages", _check_packages), ("ffmpeg", _check_ffmpeg),
     ("config", _check_config), ("assistant", _check_assistant), ("whisper", _check_whisper),
     ("token", _check_token), ("running", _check_running), ("service", _check_service),
     ("linger", _check_linger), ("tailscale", _check_tailscale), ("recall", _check_recall),
+    ("local", _check_local),
 )
 
 

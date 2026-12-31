@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.26)
+# PineComm — walkie-talkie radio (v2.27)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -36,6 +36,10 @@ Tailnet-only. Never funnel it; never expose ports.
 - `config.env` / `prompt.txt` — private settings and system prompt, both gitignored, read at startup
   (`config.env.example` lists the settings; without `prompt.txt`, `DEFAULT_PROMPT` in server.py is used).
   This repo is public: names, hostnames, IPs and chat ids go in these files or `CLAUDE.local.md`, never in tracked ones.
+- Local model (v2.27): the page's Hermie/Local button sends `X-Pinecomm-Brain: local` (`/ask` also takes `brain=local`) and `chat_stream` asks Ollama
+  (`PINECOMM_LOCAL_BASE`, `PINECOMM_LOCAL_MODEL`) with `LOCAL_SYSTEM` and the last 12 messages. Manual, per device, no tools; never switch to it automatically.
+  It needs `"reasoning_effort": "none"`: Ollama ignores `"think": false` on `/v1`, and the answer comes back empty after ~40s.
+  Its turns join the same conversation and get `brain: "local"` in `replies.json`. `GET /local` says if the model is there; the button stays hidden if not.
 - Startup (v2.22): `serve()` binds first (port taken = one line, exit 2), then makes the token, prunes `media/` and starts two
   threads: `check_assistant()` logs one line, and the speech model loads (`PINECOMM_WHISPER_WARM=0` turns that off,
   `PINECOMM_WHISPER_MODEL` picks the model). Importing server.py must stay free of side effects: put startup work in `serve()`.
