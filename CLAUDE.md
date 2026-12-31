@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.24)
+# PineComm — walkie-talkie radio (v2.25)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -40,16 +40,6 @@ Tailnet-only. Never funnel it; never expose ports.
   threads: `check_assistant()` logs one line, and the speech model loads (`PINECOMM_WHISPER_WARM=0` turns that off,
   `PINECOMM_WHISPER_MODEL` picks the model). Importing server.py must stay free of side effects: put startup work in `serve()`.
   `check_assistant()` lists `/v1/models`. Never test the assistant with a chat completion: it runs a real turn.
-- Doctor (v2.23): `.venv/bin/python server.py doctor [--json] [--quick]`, exit 1 if anything failed. To add a check, write
-  `_check_x(quick)` returning `(status, message, fix)` and list it in `CHECKS`. Checks only read, and never print the key or token.
-  `PINECOMM_DOCTOR_SKIP=service,tailscale` leaves checks out. New subcommands go in `COMMANDS`.
-- `install.sh` (v2.24): named functions run in order from `STEPS`; everything up to `check_share` only looks, so a new step that
-  changes things goes after it. It never writes `config.env` (except `--reconfigure` or a retry prompt, with a `.bak`), the token,
-  prompt, messages or flag files. It reuses server.py (`ours`, `check_result`) for ports, Tailscale and the assistant, so fix those there.
-  Keep it `shellcheck` clean: `docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:stable install.sh`.
-- A terminal opened by Hermes exports `PYTHONPATH`, which breaks this venv's numpy: `unset PYTHONPATH` before running things by hand.
-- `tests/fake_api.py` (v2.22) — stand-in assistant: `python3 tests/fake_api.py --port 9642 --key test`. Test in a copy of the
-  repo with an empty `HOME` and its own `PINECOMM_PORT`, never against the live files.
 - `token.txt` — auth token; all mutating endpoints use `X-Pinecomm-Token` header.
 
 ## Key commands
@@ -62,6 +52,20 @@ curl -s http://127.0.0.1:8790/health
 curl -sk --resolve <host>:8447:<tailnet-ip> \
   https://<host>:8447/health   # box can't reach its own ts.net name
 ```
+
+## Install and ops
+- `install.sh` (Linux): install or repair by default, `--update`, `--uninstall`, `--reconfigure`; `--help` lists the rest. Named functions
+  run in order from `STEPS`; everything up to `check_share` only looks, so a new step that changes things goes after it. It reuses
+  server.py (`ours`, `check_result`) for ports, Tailscale and the assistant, so fix those there.
+- **Never overwrite** `config.env`, `token.txt`, `prompt.txt`, `replies.json`, `conversation.json`, `memory_mode.txt`, `media/` or the
+  flag files. Only `--reconfigure` and the retry prompt change `config.env`, after copying it to `config.env.bak`. Never use `tailscale funnel`.
+- Doctor (v2.23): `.venv/bin/python server.py doctor [--json] [--quick]`, exit 1 if anything failed. To add a check, write
+  `_check_x(quick)` returning `(status, message, fix)` and list it in `CHECKS`. Checks only read, and never print the key or token.
+  `PINECOMM_DOCTOR_SKIP=service,tailscale` leaves checks out. New subcommands go in `COMMANDS`.
+- A terminal opened by Hermes exports `PYTHONPATH`, which breaks this venv's numpy: `unset PYTHONPATH` before running things by hand.
+- Testing: `python3 tests/fake_api.py --port 9642 --key test` is a stand-in assistant. Use a copy of the repo with an empty `HOME` and its
+  own `PINECOMM_PORT`, or a clean container with `./install.sh --yes --no-service --no-tailscale --api-base http://127.0.0.1:9642`.
+  Never test against the live files. Lint: `docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:stable install.sh`.
 
 ## Endpoints
 - `POST /push` — audio upload → whisper → streamed SSE reply (transcript/ack/delta/done/error)

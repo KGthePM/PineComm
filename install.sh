@@ -13,7 +13,9 @@ ME=$(id -un)
 
 usage() {
   cat <<'USAGE'
-Usage: ./install.sh [options]
+Usage: ./install.sh [options]     install, or check and repair an install
+       ./install.sh --update      get the newest version and restart
+       ./install.sh --uninstall   remove the service and the Tailscale share, keep your files
 
   --yes              no questions: use the defaults and install missing packages
   --api-base URL     your assistant's address      (default http://127.0.0.1:8642)
@@ -64,7 +66,7 @@ as_root() {
 declare -A SET=()
 SETTINGS=(PINECOMM_API_BASE PINECOMM_MODEL PINECOMM_API_KEY PINECOMM_USER_NAME PINECOMM_HOTWORDS
   PINECOMM_PORT PINECOMM_RECALL_URL PINECOMM_WHISPER_MODEL PINECOMM_WHISPER_WARM)
-YES=0 RECONFIGURE=0 SERVICE=1 TAILSCALE=1 WHISPER=1 HTTPS_PORT=''
+ACTION=install YES=0 RECONFIGURE=0 SERVICE=1 TAILSCALE=1 WHISPER=1 HTTPS_PORT=''
 PORT='' OLD_PORT='' BASE_PYTHON='' REPLACE_UNIT=0 CONFIG_SAFE=0
 
 is_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
@@ -90,6 +92,8 @@ parse_args() {
         shift
         ;;
       --yes | -y) YES=1 ;;
+      --update) ACTION=update ;;
+      --uninstall) ACTION=uninstall ;;
       --reconfigure) RECONFIGURE=1 ;;
       --no-service) SERVICE=0 ;;
       --no-tailscale) TAILSCALE=0 ;;
@@ -268,15 +272,10 @@ Move PineComm somewhere else, or use --no-service." ;;
   fi
 }
 
-check_port() {
-  PORT=${SET[PINECOMM_PORT]:-}
-  if [[ -z $PORT || (-f $CONFIG && $RECONFIGURE == 0) ]]; then PORT=$(get_setting PINECOMM_PORT); fi
-  PORT=${PORT:-8790}
-  OLD_PORT=$(get_setting PINECOMM_PORT)  # differs only when --reconfigure is moving it
-  is_port "$PORT" || die "PINECOMM_PORT in config.env isn't a port number: $PORT"
-  # free | this (this folder's PineComm: its page holds our token) | pinecomm | other
-  local holder
-  holder=$(ours '
+# port_holder: who answers on $PORT? free | this (this folder's PineComm: its page holds our
+# token) | pinecomm (another copy) | other
+port_holder() {
+  ours '
 import os, socket, urllib.request
 try:
     socket.create_connection((s.BIND_HOST, s.BIND_PORT), 3).close()
@@ -287,7 +286,17 @@ try:
 except Exception:
     page = ""
 token = open(s.TOKEN_FILE).read().strip() if os.path.exists(s.TOKEN_FILE) else ""
-print("this" if token and token in page else "pinecomm" if s.page_version(page) else "other")')
+print("this" if token and token in page else "pinecomm" if s.page_version(page) else "other")'
+}
+
+check_port() {
+  PORT=${SET[PINECOMM_PORT]:-}
+  if [[ -z $PORT || (-f $CONFIG && $RECONFIGURE == 0) ]]; then PORT=$(get_setting PINECOMM_PORT); fi
+  PORT=${PORT:-8790}
+  OLD_PORT=$(get_setting PINECOMM_PORT)  # differs only when --reconfigure is moving it
+  is_port "$PORT" || die "PINECOMM_PORT in config.env isn't a port number: $PORT"
+  local holder
+  holder=$(port_holder)
   case $holder in
     free) ;;
     this)
@@ -599,9 +608,108 @@ finish() {
   return "$broken"
 }
 
+# --- ./install.sh --update ---
+page_stamp() { sed -n 's/.*id="ver">\([^<]*\)<.*/\1/p' "$APP_DIR/index.html" | head -n 1; }
+
+# service_is_ours: is there a background service, and is it for this folder?
+service_is_ours() {
+  command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1 && unit_exists && unit_is_here
+}
+
+check_update() {
+  step "Looking for a new version..."
+  command -v git >/dev/null || die "Updating needs git. Install it, then try again."
+  [[ $(git rev-parse --show-toplevel 2>/dev/null) == "$APP_DIR" ]] ||
+    die "This folder didn't come from git clone, so it can't update itself. Download the new version instead."
+  local changed
+  changed=$(git status --porcelain --untracked-files=no)
+  [[ -z $changed ]] || die "These PineComm files have been changed here, and an update could lose that:
+$changed
+Commit them or undo them (git checkout -- FILE), then try again."
+  git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1 ||
+    die "This copy isn't on a branch that follows a remote one, so there's nothing to update from. Usually: git switch main"
+  if ! venv_works || ! find_python; then die "PineComm isn't installed here yet. Run ./install.sh first."; fi
+  PORT=$(get_setting PINECOMM_PORT)
+  PORT=${PORT:-8790}
+}
+
+do_update() {
+  local old new skip=()
+  old=$(page_stamp)
+  git pull --ff-only --quiet || die "The update didn't download (see above). Nothing was changed."
+  new=$(page_stamp)
+  setup_packages
+  if service_is_ours; then
+    step "Restarting PineComm..."
+    systemctl --user restart pinecomm
+    wait_healthy
+  else
+    skip=(running service linger)
+    warn "there's no background service for this folder. If PineComm is running, restart it by hand."
+  fi
+  step "Checking everything..."
+  local IFS=, broken=0
+  PINECOMM_DOCTOR_SKIP="${skip[*]}" "$PY" "$APP_DIR/server.py" doctor || broken=1
+  if [[ $old == "$new" ]]; then step "PineComm is up to date ($new)."; else step "Updated PineComm: $old -> $new."; fi
+  return "$broken"
+}
+
+# --- ./install.sh --uninstall ---
+do_uninstall() {
+  local port='' shared='' holder file kept=()
+  find_python || die "Python 3.10 or newer is needed to check what Tailscale is sharing."
+  PORT=$(get_setting PINECOMM_PORT)
+  PORT=${PORT:-8790}
+  step "This stops PineComm, and removes its background service and its Tailscale share."
+  say "Your settings, messages and files stay where they are."
+  # With --yes that's already answered.
+  [[ $YES == 1 ]] || ask_yes "Go ahead?" n || die "Nothing was changed."
+
+  holder=$(port_holder)  # look before stopping it
+  if service_is_ours; then
+    file=$(systemctl --user show pinecomm -p FragmentPath --value)
+    systemctl --user disable --now --quiet pinecomm
+    rm -f -- "$file"
+    systemctl --user daemon-reload
+    systemctl --user reset-failed pinecomm 2>/dev/null || true
+    say "Removed the background service."
+  else
+    say "No background service for this folder."
+  fi
+
+  if [[ $holder == pinecomm || $holder == other ]]; then
+    warn "something else is using port $PORT now, so its Tailscale share is left alone."
+  elif command -v tailscale >/dev/null; then
+    shared=$(ours 'print(*sorted(p for p, kind in (s.tailscale_shares()[0] or {}).items() if kind in ("ours", "public")))')
+  fi
+  # shellcheck disable=SC2086  # a list of ports
+  for port in $shared; do
+    if tailscale serve --https="$port" off; then
+      say "Stopped sharing on Tailscale port $port."
+    else
+      warn "couldn't stop sharing. Run: sudo tailscale serve --https=$port off"
+    fi
+  done
+  [[ -n $shared ]] || say "No Tailscale share to remove."
+
+  step "Kept, with the command to delete each:"
+  for file in config.env config.env.bak token.txt prompt.txt replies.json conversation.json memory_mode.txt media .venv; do
+    if [[ -e $APP_DIR/$file ]]; then kept+=("$APP_DIR/$file"); fi
+  done
+  for file in "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"/models--Systran--faster-whisper-*; do
+    if [[ -e $file ]]; then kept+=("$file"); fi
+  done
+  for file in ${kept[@]+"${kept[@]}"}; do say "  rm -rf $(printf %q "$file")"; done
+  say "(The faster-whisper folders hold the speech model. Other programs may use them too.)"
+  say "Or everything in this folder at once:"
+  say "  rm -rf $(printf %q "$APP_DIR")"
+}
+
 # The whole install, in order. Everything up to check_share only looks.
 STEPS=(check_system check_service check_port check_share
   setup_packages setup_config test_assistant setup_whisper setup_service setup_tailscale finish)
+UPDATE_STEPS=(check_update do_update)
+UNINSTALL_STEPS=(do_uninstall)
 
 main() {
   local current
@@ -610,6 +718,10 @@ main() {
   # Another program's Python settings (a Hermes terminal has them) would break ours.
   unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
   parse_args "$@"
+  case $ACTION in
+    update) STEPS=("${UPDATE_STEPS[@]}") ;;
+    uninstall) STEPS=("${UNINSTALL_STEPS[@]}") ;;
+  esac
   for current in "${STEPS[@]}"; do "$current"; done
 }
 

@@ -19,12 +19,16 @@ your assistant, and the answer streams back to the page. It was built for
 - **Works with Siri:** a step-by-step Shortcut guide is built in at `/guide`.
 - **Quick or deep memory:** stay in the current chat, or also search long-term memory.
 - **Small:** one Python file, one HTML file, two Python packages.
+- **One command to install**, and a `doctor` that says what's wrong.
 
 ## What you need
 
-- Linux with Python 3.12 (the version it's run on) and `ffmpeg`. On Ubuntu or Debian: `sudo apt install python3-venv ffmpeg`
-- [Tailscale](https://tailscale.com) on the computer and the phone. iPhones only allow the microphone over HTTPS, which Tailscale provides.
-- An assistant with an OpenAI-compatible streaming API (`/v1/chat/completions`). Hermes is the only one tested.
+- A Linux computer that stays on, with Python 3.10 or newer (3.12 is what it's run on). The installer offers to add
+  anything else that's missing.
+- [Tailscale](https://tailscale.com/download), logged in on the computer and the phone. iPhones only allow the
+  microphone over HTTPS, which Tailscale provides.
+- An assistant with an OpenAI-compatible streaming API (`/v1/chat/completions`), already running. Hermes is the only
+  one tested.
 
 ## Install
 
@@ -32,15 +36,63 @@ your assistant, and the answer streams back to the page. It was built for
 git clone https://github.com/KGthePM/PineComm.git && cd PineComm && ./install.sh
 ```
 
-It checks your computer first, asks a few questions, and ends with the link to open on your phone.
+It checks your computer before changing anything. Then it:
 
-### By hand
+1. asks for your assistant's address, model and key, and what the assistant should call you. Enter keeps the default,
+   and it finds a Hermes key by itself
+2. tests that your assistant answers
+3. downloads the speech model (about 145 MB, once)
+4. sets PineComm up to run in the background, from the folder you cloned
+5. shares it with your own Tailscale devices, and prints the link
+
+Run it again any time to check or repair the setup. It keeps your settings, token, prompt and messages.
+`./install.sh --help` lists the options, including `--yes` for no questions.
+
+### Add it to your iPhone
+
+Open the link it printed (`https://<your-computer>.<your-tailnet>.ts.net:8447`) in Safari, then tap
+**Share → Add to Home Screen**. For Siri, open the same link with `/guide` at the end.
+
+## Something wrong?
 
 ```bash
-git clone https://github.com/KGthePM/PineComm.git ~/PineComm && cd ~/PineComm
+.venv/bin/python server.py doctor
+```
+
+It checks everything from Python to the phone link and says how to fix what's broken.
+
+## Update or uninstall
+
+```bash
+./install.sh --update       # get the newest version and restart
+./install.sh --uninstall    # remove the background service and the Tailscale share
+```
+
+Uninstalling keeps your files, and lists the command to delete each one.
+
+## Settings
+
+- **`config.env`**: API address, model, key, your name, port and speech model. See
+  [`config.env.example`](config.env.example), or run `./install.sh --reconfigure`.
+- **`prompt.txt`**: create this to replace the default assistant instructions.
+
+Both are ignored by git. After editing either one, run `systemctl --user restart pinecomm`.
+
+Deep memory needs a [Hindsight](https://github.com/hindsightai/hindsight) server. Without one, the search is
+skipped and you still get the recap of recent turns.
+
+## Install by hand
+
+<details>
+<summary>The same steps without the installer</summary>
+
+On Ubuntu or Debian, first: `sudo apt install python3-venv ffmpeg`
+
+```bash
+git clone https://github.com/KGthePM/PineComm.git && cd PineComm
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp config.env.example config.env    # then set your API address, model and key
+install -m 600 config.env.example config.env    # then set your API address, model and key
 .venv/bin/python server.py
 ```
 
@@ -50,29 +102,16 @@ In another terminal, share it with your own Tailscale devices:
 tailscale serve --bg --https=8447 http://127.0.0.1:8790
 ```
 
-Open `https://<your-computer>.<your-tailnet>.ts.net:8447` on your phone and use **Share → Add to Home Screen**.
-The first voice message is slow because the Whisper model downloads then.
-
-To keep it running in the background:
+To keep it running in the background, stop it (Ctrl-C) and run this from your PineComm folder:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp pinecomm.service.example ~/.config/systemd/user/pinecomm.service
+sed "s|%h/PineComm|$PWD|" pinecomm.service.example > ~/.config/systemd/user/pinecomm.service
 systemctl --user enable --now pinecomm
 loginctl enable-linger    # keep running after you log out
 ```
 
-Something wrong? Run `.venv/bin/python server.py doctor`.
-
-## Settings
-
-- **`config.env`**: API address, model, key, your name and port. See [`config.env.example`](config.env.example).
-- **`prompt.txt`**: create this to replace the default assistant instructions.
-
-Restart PineComm after changing either one. Both are ignored by git.
-
-Deep memory needs a [Hindsight](https://github.com/hindsightai/hindsight) server. Without one, the search is
-skipped and you still get the recap of recent turns.
+</details>
 
 ## Security and privacy
 
