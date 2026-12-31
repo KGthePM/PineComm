@@ -1,6 +1,8 @@
 # Private: never commit
-token.txt
+token.txt*
 config.env
+pin.json*
+sessions.json*
 config.env.*
 !config.env.example
 prompt.txt

@@ -715,7 +715,7 @@ do_uninstall() {
   [[ -n $shared ]] || say "No Tailscale share to remove."
 
   step "Kept, with the command to delete each:"
-  for file in config.env config.env.bak token.txt prompt.txt replies.json conversation.json memory_mode.txt media .venv; do
+  for file in config.env config.env.bak token.txt pin.json sessions.json prompt.txt replies.json conversation.json memory_mode.txt media .venv; do
     if [[ -e $APP_DIR/$file ]]; then kept+=("$APP_DIR/$file"); fi
   done
   for file in "${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"/models--Systran--faster-whisper-*; do

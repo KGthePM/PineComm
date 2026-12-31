@@ -124,9 +124,14 @@ loginctl enable-linger    # keep running after you log out
 > [!WARNING]
 > **Keep PineComm on a private network. Never use Tailscale Funnel or open a port for it.**
 
-- **Anyone who can open the page can use your assistant.** The page contains its own access token, so the token does
-  not keep out other people on your tailnet. They can also press the update button, which only ever installs the
-  newest version from the place you cloned. If you share your tailnet, restrict the port with Tailscale access rules.
+- **Without a PIN, anyone who can open the page can use your assistant.** The page contains its own access token, so the
+  token does not keep out other people on your tailnet. They can also press the update button, which only ever installs
+  the newest version from the place you cloned.
+- **To add a PIN**, run `.venv/bin/python server.py set-pin`. Each device asks for it once, then stays unlocked for a year
+  after its last use. The Siri Shortcut isn't affected. `server.py clear-pin` removes it. Forgot it? Run `set-pin` again,
+  which also makes every device ask once more.
+- Devices that opened the page before you set the PIN may still have the token. `server.py new-token` replaces it, and
+  prints what to do next. If you share your tailnet, also restrict the port with Tailscale access rules.
 - Uploaded files are served without a token to anyone who has the link.
 - Transcription is local. **Spoken answers are not:** their text goes to Microsoft's online voices through `edge-tts`.
 - Your messages also go wherever your assistant's model runs.

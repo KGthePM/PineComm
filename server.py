@@ -9,7 +9,9 @@ bubble itself when the chair decides the reply is worth hearing elsewhere.
 import asyncio
 import base64
 import errno
+import getpass
 import hashlib
+import hmac
 import html
 import importlib
 import importlib.util
@@ -34,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.join(APP_DIR, "token.txt")
 HTML_FILE = os.path.join(APP_DIR, "index.html")
+LOCK_HTML_FILE = os.path.join(APP_DIR, "lock.html")
 MEDIA_DIR = os.path.join(APP_DIR, "media")
 
 
@@ -932,6 +935,7 @@ def load_token() -> str:
 
 TOKEN = ""  # set by serve(), like PAGE: importing this file or running a subcommand creates nothing
 PAGE = b""
+LOCK_PAGE = b""
 
 with open(HTML_FILE) as f:
     HTML_TEMPLATE = f.read()
@@ -944,6 +948,119 @@ def page_version(page):
 
 
 VERSION = page_version(HTML_TEMPLATE)
+
+
+# --- PIN lock (v2.31): with pin.json present, a device gets the real page (and the token in it) only after
+# entering the PIN once. It guards the pages alone: the token still guards everything else, so the Siri
+# Shortcut never sees it. Both files are read on each use, so set-pin and clear-pin need no restart. ---
+PIN_FILE = os.path.join(APP_DIR, "pin.json")            # {"salt", "hash", "rounds"}
+SESSIONS_FILE = os.path.join(APP_DIR, "sessions.json")  # {"pin": the PIN's salt, "sessions": {sha256(cookie): expiry}}
+PIN_ROUNDS = 200_000
+PIN_TRIES = 5
+PIN_WAIT_S = 300           # after 5 wrong PINs, doubling each time
+PIN_WAIT_MAX_S = 24 * 3600
+SESSION_COOKIE = "pc_s"
+SESSION_S = 365 * 24 * 3600   # counted from the last time the page was opened
+SESSION_SAVE_S = 24 * 3600    # don't rewrite the file for less than this
+SESSIONS_MAX = 100
+_pin_lock = threading.Lock()  # sessions.json and the counters below; also makes guesses take turns
+_pin_guesses = {"salt": "", "wrong": 0, "lockouts": 0, "until": 0.0}  # one for everybody: all requests come from 127.0.0.1
+
+
+def _write_private(path, data):
+    tmp = "%s.%s.part" % (path, secrets.token_hex(4))
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def _pin_hash(pin, salt, rounds):
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), rounds).hex()
+
+
+def _load_pin():
+    """The stored PIN, None if there is none, or {} if the file is damaged: that stays locked, and no PIN fits."""
+    try:
+        with open(PIN_FILE) as f:
+            pin = json.load(f)
+        bytes.fromhex(pin["salt"]), bytes.fromhex(pin["hash"])
+        if not pin["salt"] or not pin["hash"] or int(pin["rounds"]) < 1:
+            raise ValueError("empty value")
+        return pin
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print("pin.json can't be read (%s: %s): run server.py set-pin again" % (type(e).__name__, e),
+              file=sys.stderr, flush=True)  # stdout may be doctor --json
+        return {}
+
+
+def _load_sessions(pin):
+    """Devices that are unlocked. Those from an earlier PIN don't count."""
+    try:
+        with open(SESSIONS_FILE) as f:
+            saved = json.load(f)
+        if saved["pin"] == pin["salt"]:
+            now = time.time()
+            return {k: float(v) for k, v in saved["sessions"].items() if float(v) > now}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return {}
+
+
+def _save_sessions(pin, sessions):
+    newest = sorted(sessions.items(), key=lambda s: s[1])[-SESSIONS_MAX:]
+    _write_private(SESSIONS_FILE, {"pin": pin["salt"], "sessions": dict(newest)})
+
+
+def _session_ok(pin, cookie):
+    """Is this device unlocked? If so its year starts again."""
+    if not pin or not cookie:
+        return False
+    key = hashlib.sha256(cookie.encode()).hexdigest()
+    with _pin_lock:
+        sessions = _load_sessions(pin)
+        if key not in sessions:
+            return False
+        expiry = time.time() + SESSION_S
+        if expiry - sessions[key] > SESSION_SAVE_S:
+            sessions[key] = expiry
+            try:
+                _save_sessions(pin, sessions)
+            except OSError as e:  # disk full: still unlocked, only not renewed
+                print("sessions.json not saved: %s" % e, flush=True)
+        return True
+
+
+def _try_pin(guess):
+    """(new cookie, "", 0) if the PIN is right, else (None, what to say, seconds to wait)."""
+    with _pin_lock:
+        pin = _load_pin()
+        if pin is None:
+            return "", "", 0  # no lock any more: the reload gets the page
+        if not pin:
+            return None, "The PIN file is damaged. Run server.py set-pin on PineComm's computer.", 0
+        g = _pin_guesses
+        if g["salt"] != pin["salt"]:  # a new PIN starts over
+            g.update(salt=pin["salt"], wrong=0, lockouts=0, until=0.0)
+        wait = g["until"] - time.monotonic()
+        if wait > 0:
+            return None, "Too many wrong PINs.", int(wait) + 1
+        if hmac.compare_digest(_pin_hash(guess, pin["salt"], int(pin["rounds"])), pin["hash"]):
+            g.update(wrong=0, lockouts=0)
+            cookie = secrets.token_urlsafe(32)
+            sessions = _load_sessions(pin)
+            sessions[hashlib.sha256(cookie.encode()).hexdigest()] = time.time() + SESSION_S
+            _save_sessions(pin, sessions)
+            print("PIN accepted, device unlocked", flush=True)
+            return cookie, "", 0
+        g["wrong"] += 1
+        if g["wrong"] < PIN_TRIES:
+            return None, "Wrong PIN. Try again.", 0
+        wait = min(PIN_WAIT_S * 2 ** min(g["lockouts"], 20), PIN_WAIT_MAX_S)
+        g.update(wrong=0, lockouts=g["lockouts"] + 1, until=time.monotonic() + wait)
+        print("%d wrong PINs: unlocking is off for %d minutes" % (PIN_TRIES, wait // 60), flush=True)
+        return None, "Too many wrong PINs.", wait
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -973,6 +1090,75 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.copyfileobj(f, self.wfile, 64 * 1024)
         except OSError:
             self._send(404, b"not found", "text/plain")
+
+    def _unlocked(self):
+        """May this device have a page with the token in it? Sets self._cookie to the cookie to renew."""
+        self._cookie = ""
+        pin = _load_pin()
+        if pin is None:
+            return True
+        # By hand: other apps on this computer share its cookies whatever their port, and
+        # http.cookies drops them all when one is malformed.
+        for part in "; ".join(self.headers.get_all("Cookie") or []).split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == SESSION_COOKIE and _session_ok(pin, value):
+                self._cookie = value
+                return True
+        return False
+
+    def _send_cookie(self, value):
+        # Lax, not Strict: Strict would ask again when PineComm is opened from a link.
+        local = (self.headers.get("Host") or "").startswith(("127.0.0.1", "localhost"))  # plain http
+        self.send_header("Set-Cookie", "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax%s" % (
+            SESSION_COOKIE, value, SESSION_S, "" if local else "; Secure"))
+
+    def _send_page(self, body):
+        """A page that contains the token, or the PIN keypad in its place."""
+        if not self._unlocked():
+            body = LOCK_PAGE
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        if self._cookie:
+            self._send_cookie(self._cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _unlock(self):
+        """POST /unlock {"pin"}: the only POST without a token, so it reads little and says little."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if not 0 <= length <= 1024:
+            self.close_connection = True  # the body is left unread
+            self._send(400, b'{"error":"bad request"}', "application/json")
+            return
+        try:
+            guess = json.loads(self.rfile.read(length))["pin"]
+        except (ValueError, KeyError, TypeError):
+            guess = None
+        if not isinstance(guess, str) or not re.fullmatch(r"[0-9]{4,8}", guess):
+            self._send(400, b'{"error":"A PIN is 4 to 8 digits."}', "application/json")
+            return
+        try:
+            cookie, error, wait = _try_pin(guess)
+        except OSError as e:
+            print("unlock failed: %s" % e, flush=True)
+            self._send(500, b'{"error":"PineComm couldn\'t save this. Is its disk full?"}', "application/json")
+            return
+        if cookie is None:
+            self._send(429 if wait else 403, json.dumps({"error": error, "wait": wait}).encode(), "application/json")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "11")
+        self.send_header("Cache-Control", "no-store")
+        if cookie:
+            self._send_cookie(cookie)
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
 
     def _wants_local(self):
         """v2.27: X-Pinecomm-Brain: local (the page's Hermie/Local toggle)
@@ -1097,12 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(PAGE)))
-            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            self.end_headers()
-            self.wfile.write(PAGE)
+            self._send_page(PAGE)
         elif self.path in ("/shortcut-guide.html", "/guide"):
             # Static serve of the Shortcuts build guide (read per-request so
             # edits go live without a restart). Tailnet-only, like the app.
@@ -1116,12 +1297,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self._send(404, b'{"error":"guide missing"}', "application/json")
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(guide)))
-            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            self.end_headers()
-            self.wfile.write(guide)
+            self._send_page(guide)
         elif self.path == "/health":
             self._send(200, b'{"ok":true}', "application/json")
         elif urllib.parse.urlparse(self.path).path == "/say":
@@ -1288,7 +1464,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(409, json.dumps(snap).encode(), "application/json")
 
     def do_POST(self):
-        if self.path == "/push":
+        if self.path == "/unlock":
+            self._unlock()
+        elif self.path == "/push":
             ctype = self.headers.get("Content-Type", "")
             suffix = ".mp4" if "mp4" in ctype else (".ogg" if "ogg" in ctype else (".webm" if "webm" in ctype else ".bin"))
             raw = self._check_token()
@@ -1681,6 +1859,16 @@ def _check_token(quick):
     return _mode_check(TOKEN_FILE, "token.txt")
 
 
+def _check_pin(quick):
+    pin = _load_pin()
+    if pin is None:
+        return "ok", "no PIN: anyone on your tailnet who opens the page can use it (server.py set-pin adds one)", ""
+    if not pin:
+        return "fail", "pin.json is damaged, so no PIN unlocks the page", ".venv/bin/python server.py set-pin"
+    status, message, fix = _mode_check(PIN_FILE, "pin.json")
+    return status, "the page asks for a PIN" if status == "ok" else message, fix
+
+
 def _check_running(quick):
     base = "http://%s:%d" % (BIND_HOST, BIND_PORT)
     try:
@@ -1842,7 +2030,7 @@ def _check_local(quick):
 CHECKS = (
     ("python", _check_python), ("packages", _check_packages), ("ffmpeg", _check_ffmpeg),
     ("config", _check_config), ("assistant", _check_assistant), ("whisper", _check_whisper),
-    ("token", _check_token), ("running", _check_running), ("service", _check_service),
+    ("token", _check_token), ("pin", _check_pin), ("running", _check_running), ("service", _check_service),
     ("linger", _check_linger), ("tailscale", _check_tailscale), ("recall", _check_recall),
     ("local", _check_local),
 )
@@ -1999,8 +2187,15 @@ def _warm_whisper():
         print("speech model not loaded: %s" % e, flush=True)
 
 
+def _lock_page():
+    """lock.html with the version and index.html's own fonts, so they're stored once."""
+    fonts = "\n".join(line for line in HTML_TEMPLATE.splitlines() if line.lstrip().startswith("@font-face"))
+    with open(LOCK_HTML_FILE) as f:
+        return f.read().replace("__FONTS__", fonts).replace("__VERSION__", VERSION).encode()
+
+
 def serve():
-    global TOKEN, PAGE
+    global TOKEN, PAGE, LOCK_PAGE
     try:
         server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
     except (OSError, OverflowError) as e:
@@ -2015,6 +2210,7 @@ def serve():
     TOKEN = load_token()
     voices = json.dumps([dict(zip(("key", "name", "about"), v)) for v in VOICES])
     PAGE = HTML_TEMPLATE.replace("__TOKEN__", TOKEN).replace("__VOICES__", voices).encode()
+    LOCK_PAGE = _lock_page()
     print("PineComm %s listening on %s:%d (tailnet-only via tailscale serve), assistant %s, model %s, %s" % (
         VERSION, BIND_HOST, BIND_PORT, API_BASE, API_MODEL, "key set" if API_KEY else "no key"), flush=True)
     # Neither may hold up the page: the assistant can start after PineComm does.
@@ -2027,7 +2223,50 @@ def serve():
         pass
 
 
-COMMANDS = {"doctor": doctor}  # server.py <name> [args]: each returns an exit code
+def set_pin(args):
+    try:
+        pin = getpass.getpass("New PIN, 4 to 8 digits (nothing shows as you type): ").strip()
+        if not re.fullmatch(r"[0-9]{4,8}", pin):
+            print("A PIN is 4 to 8 digits. Nothing changed.", file=sys.stderr)
+            return 1
+        if getpass.getpass("The same PIN again: ").strip() != pin:
+            print("Those two don't match. Nothing changed.", file=sys.stderr)
+            return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\nNothing changed.", file=sys.stderr)
+        return 1
+    salt = secrets.token_hex(16)
+    _write_private(PIN_FILE, {"salt": salt, "hash": _pin_hash(pin, salt, PIN_ROUNDS), "rounds": PIN_ROUNDS})
+    print("PIN set. Each device is asked for it once, the next time it opens the page. The Siri Shortcut isn't affected.\n"
+          "Devices that opened the page before now may still have its token. To shut those out too: server.py new-token")
+    return 0
+
+
+def clear_pin(args):
+    had = os.path.exists(PIN_FILE)
+    for path in (PIN_FILE, SESSIONS_FILE):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    print("PIN removed. The page opens without one." if had else "There was no PIN.")
+    return 0
+
+
+def new_token(args):
+    tmp = "%s.%s.part" % (TOKEN_FILE, secrets.token_hex(4))
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(secrets.token_hex(16))
+    os.replace(tmp, TOKEN_FILE)
+    print("New token saved. To finish:\n"
+          "  1. Restart PineComm: systemctl --user restart %s\n"
+          "  2. Reload the page on each device.\n"
+          "  3. Copy the links in your Siri Shortcut again from the /guide page. The old ones stop working." % SERVICE)
+    return 0
+
+
+# server.py <name> [args]: each returns an exit code
+COMMANDS = {"doctor": doctor, "set-pin": set_pin, "clear-pin": clear_pin, "new-token": new_token}
 
 
 def main(argv):
@@ -2037,7 +2276,10 @@ def main(argv):
         return COMMANDS[argv[0]](argv[1:])
     wants_help = argv[0] in ("-h", "--help", "help")
     print("Usage: server.py                             start PineComm\n"
-          "       server.py doctor [--json] [--quick]   check the setup and say how to fix it",
+          "       server.py doctor [--json] [--quick]   check the setup and say how to fix it\n"
+          "       server.py set-pin                     ask for a PIN before showing the page (once per device)\n"
+          "       server.py clear-pin                   stop asking\n"
+          "       server.py new-token                   replace the access token",
           file=sys.stdout if wants_help else sys.stderr)
     return 0 if wants_help else 2
 

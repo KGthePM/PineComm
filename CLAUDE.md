@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.30)
+# PineComm — walkie-talkie radio (v2.31)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -48,6 +48,13 @@ Tailnet-only. Never funnel it; never expose ports.
   threads: `check_assistant()` logs one line, and the speech model loads (`PINECOMM_WHISPER_WARM=0` turns that off,
   `PINECOMM_WHISPER_MODEL` picks the model). Importing server.py must stay free of side effects: put startup work in `serve()`.
   `check_assistant()` lists `/v1/models`. Never test the assistant with a chat completion: it runs a real turn.
+- PIN lock (v2.31, optional): `server.py set-pin` / `clear-pin` write `pin.json` (salted PBKDF2) and need no restart. With it, `/` and `/guide`
+  serve `lock.html` (keypad, no token, no polling; the server adds the version and index.html's fonts) until `POST /unlock` sets the `pc_s` cookie.
+  Any new page that contains the token must go out through `_send_page`. Typed once per device: the cookie lasts a year from the last page load,
+  `sessions.json` keeps its sha256 and is tied to the PIN's salt, so only `set-pin`, `clear-pin` or deleting cookies ends it. Never put the keypad over a page
+  that is already open. 5 wrong PINs stop unlocking for 5 min, doubling up to a day, for everybody (all requests come from 127.0.0.1); unlocked devices carry on,
+  and `set-pin` resets it. Token checks (Shortcut, API) are unchanged. `new-token` replaces `token.txt`: restart, reload pages, copy the Shortcut links again.
+  Cookies are shared by every app on this hostname whatever its port: keep parsing them by hand, `http.cookies` drops all of them if one is malformed.
 - `token.txt` — auth token; all mutating endpoints use `X-Pinecomm-Token` header.
 
 ## Key commands
@@ -65,7 +72,7 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
 - `install.sh` (Linux): install or repair by default, `--update`, `--uninstall`, `--reconfigure`; `--help` lists the rest. Named functions
   run in order from `STEPS`; everything up to `check_share` only looks, so a new step that changes things goes after it. It reuses
   server.py (`ours`, `check_result`) for ports, Tailscale and the assistant, so fix those there.
-- **Never overwrite** `config.env`, `token.txt`, `prompt.txt`, `replies.json`, `conversation.json`, `memory_mode.txt`, `media/` or the
+- **Never overwrite** `config.env`, `token.txt`, `pin.json`, `sessions.json`, `prompt.txt`, `replies.json`, `conversation.json`, `memory_mode.txt`, `media/` or the
   flag files. Only `--reconfigure` and the retry prompt change `config.env`, after copying it to `config.env.bak`. Never use `tailscale funnel`.
 - Update button (v2.30): `GET /update` (token; `?force=1` from the refresh button) does a `git fetch` at most every 6h and returns `latest`,
   `notes` (commit titles, so write them for users) and `blocked`; `POST /update` runs `install.sh --update` through `systemd-run`, because a child of
