@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.19)
+# PineComm — walkie-talkie radio (v2.20)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
