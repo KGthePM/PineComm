@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.16)
+# PineComm — walkie-talkie radio (v2.19)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -6,7 +6,8 @@ Tailnet-only. Never funnel it; never expose ports.
 ## Architecture
 - `server.py` — stdlib `ThreadingHTTPServer` on 127.0.0.1:8790 (no frameworks).
   Served externally via `tailscale serve --https=8447` → 127.0.0.1:8790.
-- `index.html` — single-file page, near-black metal; green = Hermie/ready, red = mic live or error, amber = thinking.
+- `index.html` — single-file page, near-black metal; green = Hermie/ready, red = mic live or error, amber = thinking,
+  blue + flashing = Hermie is waiting on an answer (v2.19; keep it under 3 flashes a second).
   The talk pad (v2.15) is a canvas that only *reads* `holding`/`busy`/`speakAudio`/`serverPhase`: never let drawing
   code drive recording. Fonts are inlined, no outside requests. Server injects `__TOKEN__`
   at startup: **any edit to server.py or index.html is dead until
@@ -20,6 +21,11 @@ Tailnet-only. Never funnel it; never expose ports.
   or 24 turns; the next one opens with a recap of the last 6 turns (48h max) from `replies.json`.
   Saying "fresh start" / "new topic" drops it with no recap. Older facts live in Hermes's
   long-term memory (Hindsight), shared with Telegram: don't build a second store here.
+- Questions back (v2.17): a reply whose last two sentences hold a "?" (`_asks`) stores that question as `asking` in `conversation.json` ("" when none). The
+  question ends the turn and the answer is the next turn: never hold a turn open for it, that blocks the slot. While open, the
+  conversation lasts 24h/36 turns in both memory modes, `/status` and `done` carry `asking` (blue `#ask` card, 2h),
+  and /say accepts one-word answers and ends the question with "Run me again to answer."
+  The page chimes after any read-aloud, then reminds once after 25s (own turns only, follows Sound on/off). A failed turn leaves the question open. The asking rule itself is in the prompt.
 - `memory_mode.txt` (v2.14) — `quick` or `deep` (default), set by the page switch, `POST /memory`
   or by saying "quick/deep memory". Quick: current conversation only. Deep: also the recap, plus
   a Hindsight search for each message of 4+ words (~4s, 7s cap, skipped if it's down).
@@ -51,7 +57,7 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
 - `GET /say?token=...&text=...` (v2.9) — what the Shortcut uses now (`/guide`): holds
   up to 25s and returns plain speakable text. Slower answers: run again, say "answer".
   Speaks only the text after the last tool call (`TurnJob.spoken`), not work notes.
-  A single word is never sent to the brain (likely a sentence cut by a missing URL Encode).
+  A single word is never sent to the brain (likely a sentence cut by a missing URL Encode), unless Hermie just asked something.
 - `GET /next?token=...` (v2.11) — called by the Shortcut's Repeat (10x) after /say: the
   answer, a spoken update every ~10s, or a space once done. The first call creates
   `say_loop.flag`, which makes /say return within ~4s; delete the flag if the Repeat is removed.
@@ -60,7 +66,7 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
   with a speakable reply; every /reply body has `reply`; `bye` is present ONLY when
   the conversation should end (sign-off phrase, silence, unknown id).
   Build guide: `GET /guide` (`shortcut-guide.html`, `__TOKEN__` and `__BASE_URL__` injected per request).
-- `GET /status` — busy state from the in-flight TurnJob (`busy/started/elapsed/phase`) + `memory`
+- `GET /status` — busy state from the in-flight TurnJob (`busy/started/elapsed/phase`) + `memory` + `asking`
 - `GET /replies?since=` — sync missed turns; `GET /manifest.json` — PWA manifest
 - Busy gate: /push, /text and /ask return 409 while a turn is in flight. Take the slot
   with `_claim_slot` BEFORE transcribing, then hand it to a TurnJob or release it.

@@ -115,6 +115,7 @@ DEFAULT_PROMPT = """You are Hermie, a helpful assistant receiving a message via 
 
 - Reply in <=3 short conversational sentences, spoken style. No markdown, no links, no code blocks, no tables: this may be read aloud.
 - The user is waiting on the line, so aim to answer within about 20 seconds. If you use tools, stop at the first reliable source, then say what you found and how sure you are.
+- If you can't tell what the user wants, or a wrong guess would cost something (sending, spending, deleting), ask one short question and stop there. Do nothing else until they answer. Make the question the last sentence, with nothing after it. Otherwise make your best guess and say what you assumed. A short reply like "yes" or "the second one" is the answer to your last question.
 - Attachments: photos are included in the message itself. Videos and files are saved at the path given in the message; use your tools on them if you have any.
 """
 
@@ -180,6 +181,10 @@ def _record_reply(text, reply_text, turn_id=None, **flags):
 CONVO_FILE = os.path.join(APP_DIR, "conversation.json")
 CONVO_IDLE_S = 2 * 3600
 CONVO_MAX_TURNS = 24
+# Hermie asked something (v2.17): the answer must land in the same conversation,
+# in quick memory too, so an open question gets more room before it ends.
+ASK_IDLE_S = 24 * 3600
+ASK_MAX_TURNS = 36
 RECAP_TURNS = 6
 RECAP_MAX_AGE_S = 48 * 3600
 RECAP_CHARS = 400  # per side of a turn
@@ -256,11 +261,12 @@ def _load_convo():
         if isinstance(c["system"], str) and isinstance(c["messages"], list):
             return {"system": c["system"], "messages": c["messages"],
                     "last": float(c["last"]), "fresh_ts": float(c["fresh_ts"]),
-                    "started": float(c.get("started", 0)), "recap": bool(c.get("recap", True))}
+                    "started": float(c.get("started", 0)), "recap": bool(c.get("recap", True)),
+                    "asking": str(c.get("asking") or "")}
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return {"system": "", "messages": [], "last": 0.0, "fresh_ts": 0.0,
-            "started": 0.0, "recap": False}
+            "started": 0.0, "recap": False, "asking": ""}
 
 
 # Only touched by the turn holding the busy slot, so it needs no lock.
@@ -275,6 +281,19 @@ def _save_convo():
         os.replace(tmp, CONVO_FILE)
     except OSError as e:
         print("conversation not saved: %s" % e, flush=True)
+
+
+def _asks(text):
+    """The question this reply leaves open, or "". Looks at the last two sentences, since
+    Hermie often adds one after it ("Which store? Give me a word and I'll go.")."""
+    parts = re.split(r"(?<=[.!?])[\"')\]\u201d\u2019]*\s+", text.strip())
+    return " ".join(p for p in parts[-2:] if re.search(r"\?[\"')\]\u201d\u2019]*$", p))
+
+
+def _question_open():
+    """For the page and Siri: the question Hermie is waiting on, or "". Shorter than ASK_IDLE_S,
+    so yesterday's question still works but no longer lights up the pad."""
+    return convo["asking"] if time.time() - convo["last"] < CONVO_IDLE_S else ""
 
 
 def _clip(text):
@@ -300,7 +319,9 @@ def _roll_convo():
     now = time.time()
     deep = memory_mode == "deep"
     turns = len(convo["messages"]) // 2
-    if turns and turns < CONVO_MAX_TURNS and now - convo["last"] < CONVO_IDLE_S:
+    max_turns, idle_s = ((ASK_MAX_TURNS, ASK_IDLE_S) if convo["asking"]
+                         else (CONVO_MAX_TURNS, CONVO_IDLE_S))
+    if turns and turns < max_turns and now - convo["last"] < idle_s:
         if convo["recap"] or not deep:
             return
         now, messages = convo["started"], convo["messages"]
@@ -313,13 +334,15 @@ def _roll_convo():
     if recap:
         system += ("\nEarlier radio turns, for background only. " + USER_NAME + " may be on a new topic, "
                    "and facts like weather or status may be out of date:\n" + recap)
+    if not messages:
+        convo["asking"] = ""
     convo.update(system=system, messages=messages, started=now, recap=deep)
     print("conversation %s, recap %d chars" % ("continued" if messages else "started", len(recap)),
           flush=True)
 
 
 def _fresh_start():
-    convo.update(system="", messages=[], fresh_ts=time.time())
+    convo.update(system="", messages=[], fresh_ts=time.time(), asking="")
     _save_convo()
 
 
@@ -458,12 +481,15 @@ def chat_stream(text, image_b64=None, on_tool=None):
                 yield delta
 
 
-def _remember_turn(text, reply, had_photo=False):
+def _remember_turn(text, reply, had_photo=False, asking=None):
     """Add a finished turn to the conversation. Failed turns go in too: the user's
-    next words are often "try again", and the first message must never change."""
+    next words are often "try again", and the first message must never change.
+    asking=None (failed turn) leaves an open question open, so it can be answered again."""
     convo["messages"] += [
         {"role": "user", "content": text + (" [photo attached]" if had_photo else "")},
         {"role": "assistant", "content": reply}]
+    if asking is not None:
+        convo["asking"] = asking
     convo["last"] = time.time()
     _save_convo()
 
@@ -607,6 +633,7 @@ class TurnJob:
         self.image_b64 = image_b64
         self.reply = ""
         self.error = None
+        self.asking = ""  # the question the reply ends with, if any
         self.done = False
         self.deltas = queue.Queue()
         self._ack_lock = threading.Lock()
@@ -644,6 +671,11 @@ class TurnJob:
         cuts = [0] + self._tool_marks + [len(self.reply)]
         parts = [self.reply[a:b].strip() for a, b in zip(cuts, cuts[1:])]
         return next((p for p in reversed(parts) if p), "")
+
+    def aloud(self):
+        """What Siri says. Its run ends after this, so a question needs a way to answer."""
+        text = self.spoken() or "Hermie didn't answer. Try again."
+        return text + (" Run me again to answer." if self.asking else "")
 
     def _ack(self):
         """Tell the page "on it", once, and only while there is no answer yet."""
@@ -701,8 +733,9 @@ class TurnJob:
             return
         finally:
             ack_timer.cancel()
-        _remember_turn(self.text, self.reply, bool(self.image_b64))
         spoken = self.spoken()  # without work notes, for the next recap
+        self.asking = _asks(spoken)
+        _remember_turn(self.text, self.reply, bool(self.image_b64), self.asking)
         _record_reply(self.text, self.reply, self.id,
                       **({"spoken": spoken} if spoken != self.reply.strip() else {}))
         _dup_count_up(self.text)
@@ -801,9 +834,10 @@ class Handler(BaseHTTPRequestHandler):
             job, prefix = prev, "We got cut off. "
         elif not norm:
             return "I didn't hear anything. Try again.", None
-        elif len(text.split()) == 1:
+        elif len(text.split()) == 1 and not (_question_open() and _last_say):
             # iOS cuts an unencoded URL at the first space, so a lone word is
-            # probably a chopped sentence. Never let the brain act on it.
+            # probably a chopped sentence. Never let the brain act on it, unless it
+            # answers a question and longer messages have come through whole.
             return ("I only got one word: %s. If you said more, the shortcut is missing "
                     "its URL Encode step. Check step 5 in the guide." % text), None
         else:
@@ -827,7 +861,7 @@ class Handler(BaseHTTPRequestHandler):
             _wait_job(job, SAY_WAIT_S)
             if not job.done:
                 return "On it. This one needs more time. Run me again in a minute and say: answer.", None
-        return prefix + (job.spoken() or "Hermie didn't answer. Try again."), job
+        return prefix + job.aloud(), job
 
     def _next(self):
         """Follow-up inside the Shortcut's Repeat: the answer, a spoken update,
@@ -839,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
         # The last repeat holds on longer: it is the final chance to speak the answer.
         _wait_job(job, SAY_WAIT_S if job.nexts >= SAY_REPEATS else SAY_NEXT_S)
         if job.done:
-            return job.spoken() or "Hermie didn't answer. Try again.", job
+            return job.aloud(), job
         if job.nexts >= SAY_REPEATS:
             return "This one's taking a while. Run me again later and say: answer.", None
         return _filler(job), None
@@ -995,7 +1029,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("X-Pinecomm-Token") != TOKEN:
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
-            self._send(200, json.dumps({**_busy_snapshot(), "memory": memory_mode}).encode(), "application/json")
+            self._send(200, json.dumps({
+                **_busy_snapshot(), "memory": memory_mode, "asking": _question_open()}).encode(), "application/json")
         elif self.path.startswith("/replies"):
             # Finished-turn sync for pages that were suspended mid-answer (v1.5).
             if self.headers.get("X-Pinecomm-Token") != TOKEN:
@@ -1295,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
                 if job.error:
                     event({"type": "error", "error": "brain didn't answer: %s" % job.error})
                 else:
-                    event({"type": "done", "spoken": job.spoken()})
+                    event({"type": "done", "spoken": job.spoken(), "asking": job.asking})
             self.close_connection = True
         except (BrokenPipeError, ConnectionResetError):
             pass
