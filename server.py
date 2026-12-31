@@ -1202,7 +1202,7 @@ PAIR_LETTERS = "ABCDEFGHJKMNPQRTUVWXYZ2346789"  # nothing that looks like someth
 PAIR_CODE_S = 600
 PAIR_TRIES = 5
 # All a hub key opens. Never a page with the token in it, /ask, /reply or /update.
-HUB_PATHS = {("GET", "/status"), ("GET", "/replies"), ("GET", "/say"), ("GET", "/next"), ("GET", "/hub/whoami"),
+HUB_PATHS = {("GET", "/status"), ("GET", "/replies"), ("GET", "/say"), ("GET", "/next"), ("GET", "/hub/whoami"), ("GET", "/local"),
              ("POST", "/memory"), ("POST", "/stop"), ("POST", "/text"), ("POST", "/media"), ("POST", "/hub/unpair")}
 _hub_lock = threading.Lock()
 
@@ -1401,11 +1401,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Pinecomm-Token") != TOKEN:
             self._send(403, b'{"error":"bad token"}', "application/json")
             return
-        if path not in ("/status", "/replies"):
+        if path not in ("/status", "/replies", "/local"):
             self._send(404, b"not found", "text/plain")
             return
         try:
-            status, body = _box_raw(member, "GET", path + ("?" + query if query else ""))
+            # /local waits up to CHECK_TIMEOUT_S for Ollama over there
+            status, body = _box_raw(member, "GET", path + ("?" + query if query else ""), wait=CHECK_TIMEOUT_S + 3)
+            if path == "/local" and status == 403:  # older than v2.38: no button, not "pair it again"
+                status, body = 200, b'{"models": []}'
             if path == "/status" and status == 200:
                 body = json.dumps(_with_sending(cid, json.loads(body))).encode()
         except (*BOX_ERRORS, ValueError) as e:
@@ -1536,6 +1539,9 @@ class Handler(BaseHTTPRequestHandler):
             headers.update({"X-Media-Url": media, "X-Media-Kind": self.headers.get("X-Media-Kind", "file")})
         if self._turn_id():
             headers["X-Pinecomm-Turn"] = self._turn_id()
+        local = self._wants_local()
+        if local:  # that computer's own local model (v2.38)
+            headers.update({"X-Pinecomm-Brain": "local", "X-Pinecomm-Local-Model": local})
         if not _handoff(cid):
             self._send(200, STOPPED_EARLY, "application/json")
             return None
@@ -1983,7 +1989,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(404, b"not found", "text/plain")
         elif self.path == "/local":  # v2.27: which local models are there? (none hides the page's button)
-            if self.headers.get("X-Pinecomm-Token") != TOKEN:
+            if not self._allowed():
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             self._send(200, json.dumps({"models": local_models()[0]}).encode(), "application/json")

@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.37)
+# PineComm — walkie-talkie radio (v2.38)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -78,13 +78,14 @@ question stay on the member. Not done yet: Siri picking a channel.
   Pairing the same address again keeps its id. NAME is the hub's own label and wins over the member's `PINECOMM_CHANNEL_NAME`.
 - `_box_request` connects to the member's tailnet IP (from `tailscale status`) with its ts.net name for the certificate, because the hub may not resolve ts.net names.
 - Hub routes (v2.33), page token: `GET /channels` (all channels, 3s cache), `POST /hub/members {"address","code","name"}` (pair from the page), and `/ch/<id>/` +
-  `status`, `replies`, `memory`, `text`, `push`, `media`. `GET /ch/<id>/media/<file>` needs no token, like `/media/`. Channel 1 keeps the plain paths.
+  `status`, `replies`, `local`, `memory`, `text`, `push`, `media`. `GET /ch/<id>/media/<file>` needs no token, like `/media/`. Channel 1 keeps the plain paths.
   `/ch/<id>/push` transcribes here, then sends text to the member even if the phone has left. `_sending` marks the channel busy until the member has it: always release it in `finally`.
   Never send a turn twice. A member that is off or refuses our key gives 502 with a sentence the page shows as it is.
 - Page (v2.34): `cur` is the channel, `chPath()` every call's path, `chKey()` every per-channel storage key (id + `uid`, because a new box can get an old number; channel 1 keeps the old keys).
   Anything that waits on the network and then touches the log or the status must note `cur` first and check `isCur()` after. `switchTo()` never stops a turn: it marks it `gone`, the
   message still goes to its own channel, and the answer comes with that channel's next sync. Names from other computers go in with `textContent` only.
-  The Hermie/Local button only shows on channel 1. With one channel there is no pill; Settings, or tapping the version number, opens the same panel for pairing.
+  The Hermie/Local button (v2.38) works on every channel with that computer's own models: `/ch/<id>/local` lists them, `_ch_send` passes the choice on, and
+  the choice is saved per channel (`loadBrain()` on a switch). A member older than v2.38 refuses `/local`, so the button stays hidden there. With one channel there is no pill; Settings, or tapping the version number, opens the same panel for pairing.
 - Settings on the page (v2.35): `GET /setup`, `POST /setup/pin {"pin","current"}` (empty `pin` removes it), `/setup/code`, `/setup/forget {"id"}`, `/hub/members` and
   `/hub/members/remove {"id"}`. All go through `_owner()`: with a PIN set they need its cookie as well as the token, since devices from before the PIN still have the token.
   Anything a user has to set up belongs here, not only in a terminal command. `#nopin` reminds once per device. `install.sh` asks for a PIN too (`setup_pin`, not with `--yes`).

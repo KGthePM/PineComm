@@ -204,7 +204,7 @@
 <body>
 <header>
   <h1>PineComm</h1>
-  <p><b id="ver">v2.37</b><span id="net"> &middot; tailnet only</span></p>
+  <p><b id="ver">v2.38</b><span id="net"> &middot; tailnet only</span></p>
   <button id="voice" aria-haspopup="dialog" aria-label="Voice">Voice</button>
   <button id="snd" aria-pressed="true">Sound on</button>
   <button id="cog" aria-haspopup="dialog" aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
@@ -939,7 +939,7 @@ async function send(blob) {
       'X-Pinecomm-Token': TOKEN,
       'X-Pinecomm-Turn': key,
     };
-    const turnBrain = localOn() ? 'local' : '';   // v2.27: which brain this whole turn belongs to
+    const turnBrain = localBrain ? 'local' : '';   // v2.27: which brain this whole turn belongs to
     if (turnBrain) { headers['X-Pinecomm-Brain'] = turnBrain; headers['X-Pinecomm-Local-Model'] = localModel; }
     if (file) {
       setStatus('Uploading 0%', 'thinking');
@@ -1146,22 +1146,21 @@ memBtns.forEach(b => b.addEventListener('click', async () => {
     if (!busy && isCur(at)) setStatus("Couldn't switch memory, try again");
   } finally { memSaving = false; }
 }));
-// --- Hermie/Local (v2.27): Local is a chat-only model on the server's own computer, for when Hermie
-// is down. Saved per device; each message carries the choice. Hidden if the server has no such model. ---
+// --- Hermie/Local (v2.27): Local is a chat-only model on the channel's own computer, for when Hermie
+// is down. Saved per device and channel (v2.38); each message carries the choice. Hidden if that computer has no such model. ---
 const brainBtn = document.getElementById('brain');
 const modelBtn = document.getElementById('model'), modelDlg = document.getElementById('models');
 let localBrain = false;
-let localModels = [];   // [{key, name, about}] installed on the server, its default first
+let localModels = [];   // [{key, name, about}] installed on that computer, its default first
 let localModel = '';    // the one picked on this device (v2.28); '' or a removed one means the default
-try { localBrain = localStorage.getItem('pinecomm_brain') === 'local'; localModel = localStorage.getItem('pinecomm_local_model') || ''; } catch (e) {}
-const localOn = () => localBrain && cur.id === '1';   // the local model runs on this server, so only its own channel has it
+const localSeen = {};   // by chKey: localModels as last heard, so the buttons don't jump after a switch
 function showBrain() {
   brainBtn.textContent = localBrain ? 'Local' : 'Hermie';
   brainBtn.setAttribute('aria-pressed', String(localBrain));
   brainBtn.setAttribute('aria-label', localBrain ? 'Local model answers. Switch to Hermie' : 'Hermie answers. Switch to local model');
-  brainBtn.hidden = cur.id !== '1' || !(localBrain || localModels.length);   // while it's on there's always a way back
+  brainBtn.hidden = !(localBrain || localModels.length);   // while it's on there's always a way back
   const now = localModels.find(m => m.key === localModel) || localModels[0];
-  const pick = localOn() && localModels.length > 0;
+  const pick = localBrain && localModels.length > 0;
   modelBtn.hidden = !pick;
   document.getElementById('mem').hidden = pick;
   if (!now) return;
@@ -1172,7 +1171,7 @@ function showBrain() {
 brainBtn.addEventListener('click', () => {
   if (busy) return;
   localBrain = !localBrain;
-  try { localStorage.setItem('pinecomm_brain', localBrain ? 'local' : 'hermie'); } catch (e) {}
+  try { localStorage.setItem(chKey('pinecomm_brain'), localBrain ? 'local' : 'hermie'); } catch (e) {}
   showBrain();
   setStatus(localBrain ? 'Local: chat only, no tools' : who() + ' is back on');
 });
@@ -1184,7 +1183,7 @@ function modelRow(m) {
   r.querySelector('small').textContent = m.about;
   r.addEventListener('click', () => {
     localModel = m.key;
-    try { localStorage.setItem('pinecomm_local_model', localModel); } catch (e) {}
+    try { localStorage.setItem(chKey('pinecomm_local_model'), localModel); } catch (e) {}
     showBrain();
     modelDlg.close();
     if (!busy) setStatus('Local: ' + m.name);
@@ -1194,17 +1193,28 @@ function modelRow(m) {
 modelBtn.addEventListener('click', () => { if (!holding) openSheet(modelDlg); });
 document.getElementById('mdone').addEventListener('click', () => modelDlg.close());
 modelDlg.addEventListener('click', e => { tapOut(modelDlg, e); });
+function setLocal(models) {
+  localModels = localSeen[chKey('')] = models;
+  document.getElementById('mlist').replaceChildren(...models.map(modelRow));
+  showBrain();
+}
 async function findLocal() {
+  const at = cur;
   try {
-    const res = await fetch('/local', { headers: { 'X-Pinecomm-Token': TOKEN }, cache: 'no-store' });
+    const res = await fetch(chPath('/local'), { headers: { 'X-Pinecomm-Token': TOKEN }, cache: 'no-store' });
     if (!res.ok) return;
-    localModels = (await res.json()).models;
-    document.getElementById('mlist').replaceChildren(...localModels.map(modelRow));
-    showBrain();
+    const models = (await res.json()).models;
+    if (isCur(at)) setLocal(models);
   } catch (err) { /* offline: checked again on return */ }
 }
-showBrain();
-findLocal();
+function loadBrain() {   // this channel's own choice and models
+  if (modelDlg.open) modelDlg.close();
+  localBrain = false; localModel = '';
+  try { localBrain = localStorage.getItem(chKey('pinecomm_brain')) === 'local'; localModel = localStorage.getItem(chKey('pinecomm_local_model')) || ''; } catch (e) {}
+  setLocal(localSeen[chKey('')] || []);
+  findLocal();
+}
+loadBrain();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !localModels.length) findLocal(); });
 
 // --- update button (v2.30): shown when the server finds a newer version. It updates and restarts itself;
@@ -1301,7 +1311,7 @@ async function pollStatus() {
     if (!res.ok) return;
     const st = await res.json();
     if (!isCur(at)) return;
-    if (downText) { if (!busy && !holding && statusEl.textContent === downText) setStatus(idleText()); downText = ''; }
+    if (downText) { if (!busy && !holding && statusEl.textContent === downText) setStatus(idleText()); downText = ''; findLocal(); }
     if (!memSaving) showMem(st.memory);
     if (!st.busy && !busy) showAsk(st.asking);
     if (st.busy) {
@@ -1437,7 +1447,7 @@ function switchTo(c) {
   pendingMedia = back.media || null;
   delete news[chKey('')];
   wasBusy = false; nudges = 0; downText = ''; padErrUntil = 0;
-  loadLog(); render(); renderChip(); showBrain();
+  loadLog(); render(); renderChip(); loadBrain();
   showAsk(''); showAsk(c.asking);
   if (c.memory) showMem(c.memory);
   setStatus(idleText());
