@@ -381,7 +381,7 @@ def _set_mode(mode):
         print("memory mode not saved: %s" % e, flush=True)
 
 
-def _recall(text):
+def _recall(text, slot=None):
     """Long-term memories about this message, as a block for the brain ("" if none).
     The <memory-context> fence keeps Hermes from saving them again as new memories."""
     if len(text.split()) < RECALL_MIN_WORDS:
@@ -393,7 +393,7 @@ def _recall(text):
                            "types": ["observation"]}).encode()
         req = urllib.request.Request(RECALL_URL, data=body,
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=RECALL_TIMEOUT_S) as resp:
+        with _open_stoppable(req, RECALL_TIMEOUT_S, slot) as resp:
             found = [" ".join(r["text"].split()) for r in json.load(resp)["results"]]
     except Exception as e:  # noqa: BLE001 - memory is a bonus, never a reason to fail a turn
         print("recall skipped after %.1fs: %s" % (time.monotonic() - t0, e), flush=True)
@@ -457,7 +457,7 @@ def _recap(now):
     since = max(now - RECAP_MAX_AGE_S, convo["fresh_ts"])
     canned = (_DUP_ACK, _FRESH_ACK, *_MODE_ACKS.values())
     turns = [t for t in replies if since < t["ts"] <= now and t.get("reply")
-             and not t.get("error") and t["reply"] not in canned]
+             and not t.get("error") and not t.get("stopped") and t["reply"] not in canned]
     return "\n".join("[%s] %s: %s\nYou: %s" % (
         time.strftime("%a %b %d %H:%M", time.localtime(t["ts"])), USER_NAME,
         _clip(t["transcript"]), _clip(t.get("spoken") or t["reply"]))
@@ -572,11 +572,12 @@ def transcribe(raw: bytes, suffix: str) -> str:
             return " ".join(s.text for s in segments).strip()
 
 
-def chat_stream(text, image_b64=None, on_tool=None, local=""):
+def chat_stream(text, image_b64=None, on_tool=None, local="", slot=None):
     """Yield reply deltas from the brain (OpenAI SSE streaming).
     image_b64: optional base64 JPEG — sent as a vision part so the brain sees it.
     on_tool: called with the tool name each time the brain starts a tool (hermes.tool.progress).
     local: a chat-only fallback model on this box (Ollama) to use instead of Hermie.
+    slot: the turn's slot, so that stop_turn can hang up. The stream then just ends, or fails.
     The conversation keeps only a text stub so old turns don't replay megabytes of base64."""
     _roll_convo()
     # No "[PineComm]" tag on messages: Hermes searches its memory with this exact
@@ -604,7 +605,7 @@ def chat_stream(text, image_b64=None, on_tool=None, local=""):
             method="POST", headers={"Content-Type": "application/json"},
         )
     else:
-        memories = _recall(text) if memory_mode == "deep" else ""
+        memories = _recall(text, slot) if memory_mode == "deep" else ""
         messages[-1]["content"] += memories  # this request only; never kept in the conversation
         if image_b64:
             messages[-1] = {"role": "user", "content": [
@@ -626,7 +627,7 @@ def chat_stream(text, image_b64=None, on_tool=None, local=""):
         )
     reply = ""
     event_name = ""
-    with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT_S) as resp:
+    with _open_stoppable(req, CHAT_TIMEOUT_S, slot) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", "replace").strip()
             if not line:  # blank line ends an SSE frame
@@ -680,7 +681,7 @@ _DONE = object()  # queue sentinel: stream ended (check job.error for failure)
 # --- server-truth busy state (v2.1): one slot for the in-flight turn.
 # Survives page reloads/backgrounding — the page polls GET /status for it. ---
 _active_lock = threading.Lock()
-_active = None  # {"started": float, "phase": "decoding"|"thinking"|"responding"}; see _claim_slot
+_active = None  # {"id", "started", "phase": "decoding"|"thinking"|"responding"|"updating", "stopped", "sock"}; see _claim_slot
 
 # --- /ask registry (v2.5): async ask — POST/GET /ask returns {"id"} instantly,
 # GET /reply?id=... reports pending/done. Shortcuts can't hold long connections. ---
@@ -779,20 +780,23 @@ def _busy_snapshot():
             return {"busy": False}
         return {
             "busy": True,
+            "id": _active["id"],
             "started": _active["started"],
             "elapsed": round(time.time() - _active["started"], 1),
             "phase": _active["phase"],
         }
 
 
-def _claim_slot(phase):
+def _claim_slot(phase, turn_id=""):
     """Atomically take the one turn slot. Returns its state, or None if busy.
+    turn_id: the id the page chose, so it can stop the turn before it has heard back.
     Whoever claims it must hand it to a TurnJob or call _release_slot."""
     global _active
     with _active_lock:
         if _active is not None:
             return None
-        _active = {"started": time.time(), "phase": phase}
+        _active = {"id": turn_id or secrets.token_hex(8), "started": time.time(), "phase": phase,
+                   "stopped": False, "sock": None}
         return _active
 
 
@@ -803,6 +807,51 @@ def _release_slot(state):
             _active = None
 
 
+# --- stop button (v2.36): hang up on the model. Ollama and Hermes both drop the work when
+# their client goes away. The turn's own thread then ends it as usual and frees the slot. ---
+STOPPED = "⌁ stopped"
+
+
+def stop_turn(turn_id=""):
+    """Stop the running turn, only if it's the one named (when one is). False if there's nothing to stop."""
+    with _active_lock:
+        if _active is None or _active["phase"] == "updating" or (turn_id and _active["id"] != turn_id):
+            return False
+        _active["stopped"] = True
+        if _active["sock"] is not None:
+            try:  # shutdown, not close: it wakes the thread that is reading. Called on the plain socket for TLS too
+                socket.socket.shutdown(_active["sock"], socket.SHUT_RDWR)
+            except OSError:
+                pass  # already closed
+        return True
+
+
+def _open_stoppable(req, timeout, slot):
+    """urlopen, but stop_turn can cut it off at any point, even before the first byte of the answer."""
+    if slot is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def noting(base):
+        class Connection(base):
+            def connect(self):
+                super().connect()
+                with _active_lock:
+                    slot["sock"] = self.sock
+                    if slot["stopped"]:
+                        raise OSError("stopped")
+        return Connection
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, r):
+            return self.do_open(noting(http.client.HTTPConnection), r)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, r):
+            return self.do_open(noting(http.client.HTTPSConnection), r)
+
+    return urllib.request.build_opener(Http, Https).open(req, timeout=timeout)
+
+
 class TurnJob:
     """Consumes chat_stream in its own thread, always to completion.
     The HTTP handler relays deltas live while the client is attached; if the
@@ -811,13 +860,14 @@ class TurnJob:
     and always releases it."""
 
     def __init__(self, state, text, image_b64=None, bye=False, local=""):
-        self.id = secrets.token_hex(8)
+        self.id = state["id"]
         self.text = text
         self.bye = bye  # tells the Shortcut loop to end after this reply
         self.image_b64 = image_b64
         self.local = local  # v2.27: the chat-only local model to use instead of Hermie
         self.reply = ""
         self.error = None
+        self.stopped = ""  # what the log says, once it has been stopped
         self.asking = ""  # the question the reply ends with, if any
         self.done = False
         self.deltas = queue.Queue()
@@ -861,6 +911,8 @@ class TurnJob:
     def aloud(self):
         """What Siri says. A question needs a way to answer: "Your turn" on the next
         /next call, or running the Shortcut again when there won't be one."""
+        if self.stopped:
+            return "Stopped."
         text = self.spoken() or "Hermie didn't answer. Try again."
         hands_free = os.path.exists(SAY_TALK_FLAG) and self.nexts < SAY_REPEATS
         return text + (" Run me again to answer." if self.asking and not hands_free else "")
@@ -873,7 +925,17 @@ class TurnJob:
             self._acked = True
             self.deltas.put(("ack", ACK_TEXT))
 
+    def _stop(self, **flags):
+        """End a stopped turn: keep what was said so far. It isn't an error."""
+        self.stopped = (self.reply + " ⌁ (stopped)") if self.reply else STOPPED
+        print("turn %s stopped" % self.id, flush=True)
+        _record_reply(self.text, self.stopped, self.id, stopped=True, **flags)
+
     def _answer(self):
+        brain = {"brain": "local"} if self.local else {}
+        if self._state["stopped"]:  # while it was being transcribed: the brain never saw it
+            self._stop(**brain)
+            return
         # v2.2: identical repeat past DUP_LIMIT gets the canned ack, not a
         # brain call (conversation untouched — the brain never sees the spam).
         if not self.image_b64 and _dup_hit(self.text) >= DUP_LIMIT:
@@ -894,7 +956,6 @@ class TurnJob:
             self.deltas.put(self.reply)
             _record_reply(self.text, self.reply, self.id)
             return
-        brain = {"brain": "local"} if self.local else {}
         if self.local:
             self.local = pick_local(self.local)
         ack_timer = threading.Timer(ACK_AFTER_S, self._ack)
@@ -902,15 +963,21 @@ class TurnJob:
         ack_timer.start()
         try:
             for delta in chat_stream(self.text, image_b64=self.image_b64,
-                                     on_tool=self._on_tool, local=self.local):
+                                     on_tool=self._on_tool, local=self.local, slot=self._state):
                 if not self.reply:  # first token: brain started answering
                     self._state["phase"] = "responding"
                 with self._ack_lock:  # an ack can never land after the answer starts
                     self.reply += delta
                     self.deltas.put(delta)
+            if self._state["stopped"]:
+                raise OSError("stopped")  # the stream just ended early
             if not self.reply:
                 raise RuntimeError("empty reply")
         except Exception as e:  # noqa: BLE001
+            if self._state["stopped"]:
+                _remember_turn(self.text, (self.reply + " [stopped by the user]").strip(), bool(self.image_b64))
+                self._stop(**brain)
+                return
             self.error = _plain_error(e, self.local)
             print("turn %s failed:" % self.id, flush=True)
             traceback.print_exc()
@@ -1096,7 +1163,7 @@ PAIR_CODE_S = 600
 PAIR_TRIES = 5
 # All a hub key opens. Never a page with the token in it, /ask, /reply or /update.
 HUB_PATHS = {("GET", "/status"), ("GET", "/replies"), ("GET", "/say"), ("GET", "/next"), ("GET", "/hub/whoami"),
-             ("POST", "/memory"), ("POST", "/text"), ("POST", "/media"), ("POST", "/hub/unpair")}
+             ("POST", "/memory"), ("POST", "/stop"), ("POST", "/text"), ("POST", "/media"), ("POST", "/hub/unpair")}
 _hub_lock = threading.Lock()
 
 
@@ -1356,8 +1423,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._ch_down(member, e)
                 return
             self._ch_answer(member, status, body)
+        elif path == "/stop":
+            self._ch_stop(cid, member, raw)
         elif path in ("/text", "/push"):
-            if not _start_sending(cid):
+            if not _start_sending(cid, self._turn_id()):
                 self._ch_busy(member)
                 return
             conn = resp = None
@@ -1371,6 +1440,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._ch_pipe(member, conn, resp)
         else:
             self._send(404, b"not found", "text/plain")
+
+    def _ch_stop(self, cid, member, raw):
+        """Still being transcribed here: it never leaves. Otherwise the member stops it."""
+        if _stop_before_handoff(cid, self._stop_id(raw)):
+            self._send(200, b'{"stopped":true}', "application/json")
+            return
+        try:
+            status, body = _box_raw(member, "POST", "/stop", raw)
+        except BOX_ERRORS as e:
+            self._ch_down(member, e)
+            return
+        if status == 404:  # older than v2.36
+            status, body = 502, json.dumps({"error": "Update PineComm on %s to stop it from here" % member["name"]}).encode()
+        self._ch_answer(member, status, body)
 
     def _ch_busy(self, member):
         self._send(409, json.dumps({"busy": True, "error": "%s is already answering" % member["name"]}).encode(),
@@ -1408,6 +1491,11 @@ class Handler(BaseHTTPRequestHandler):
         headers = {"X-Pinecomm-Hub": member["key"], "Content-Type": "text/plain"}
         if media:
             headers.update({"X-Media-Url": media, "X-Media-Kind": self.headers.get("X-Media-Kind", "file")})
+        if self._turn_id():
+            headers["X-Pinecomm-Turn"] = self._turn_id()
+        if not _handoff(cid):
+            self._send(200, b'{"transcript":"","reply":"Stopped","stopped":true}', "application/json")
+            return None
         conn = None
         try:
             conn = _open_box(member, 90)  # it may shrink a photo before it answers; then it pings every 10s
@@ -1583,6 +1671,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b'{"ok":true}')
 
+    def _turn_id(self):
+        """The id the page chose for this turn (v2.36), "" if none or not one of ours."""
+        turn_id = self.headers.get("X-Pinecomm-Turn", "")
+        return turn_id if re.fullmatch(r"[0-9a-f]{16}", turn_id) else ""
+
+    def _stop_id(self, raw):
+        """The turn a /stop body names: {"id": "..."}. "" means whatever is running."""
+        try:
+            return str(json.loads(raw).get("id") or "")
+        except (ValueError, AttributeError):
+            return ""
+
     def _wants_local(self):
         """v2.27: X-Pinecomm-Brain: local (the page's Hermie/Local toggle)
         routes this transmission to the chat-only local model, and X-Pinecomm-Local-Model
@@ -1629,7 +1729,7 @@ class Handler(BaseHTTPRequestHandler):
         norm = _norm_text(text)
         _say_current = None  # /next only ever talks about this run's turn
         prev = _last_say
-        missed = (prev is not None and not prev.delivered
+        missed = (prev is not None and not prev.delivered and not prev.stopped
                   and time.time() - prev.started < SAY_MISSED_S)
         prefix = ""
         if norm in _SIGN_OFFS:
@@ -1791,7 +1891,7 @@ class Handler(BaseHTTPRequestHandler):
                     "reply": "Still working on it. The answer will be in the PineComm app.",
                 }).encode(), "application/json")
                 return
-            reply = job.reply if job.reply else "brain didn't answer — try again"
+            reply = "Stopped." if getattr(job, "stopped", "") else job.reply if job.reply else "brain didn't answer — try again"
             out = {"status": "done", "reply": reply}
             if job.bye:  # key only present when the loop should end
                 out["bye"] = "yes"
@@ -1937,7 +2037,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # Claim before transcribing (v2.7): a second press during the
             # decode gets its 409 instead of starting a second turn.
-            slot = _claim_slot("decoding")
+            slot = _claim_slot("decoding", self._turn_id())
             if slot is None:
                 self._busy_reject()
                 return
@@ -1968,7 +2068,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = self._check_token()
             if raw is None:
                 return
-            slot = _claim_slot("thinking")
+            slot = _claim_slot("thinking", self._turn_id())
             if slot is None:
                 self._busy_reject()
                 return
@@ -2007,6 +2107,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             _set_mode(mode)
             self._send(200, json.dumps({"memory": mode}).encode(), "application/json")
+        elif self.path == "/stop":
+            raw = self._check_token()
+            if raw is None:
+                return
+            self._send(200, json.dumps({"stopped": stop_turn(self._stop_id(raw))}).encode(), "application/json")
         elif self.path == "/update":
             if self._check_token() is None:
                 return
@@ -2209,7 +2314,9 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     client_gone = True
             if not client_gone:
-                if job.error:
+                if job.stopped:
+                    event({"type": "stopped", "text": job.stopped})
+                elif job.error:
                     event({"type": "error", "error": "brain didn't answer: %s" % job.error})
                 else:
                     event({"type": "done", "spoken": job.spoken(), "asking": job.asking})
@@ -2833,7 +2940,7 @@ CHANNELS_FRESH_S = 3
 CHANNEL_WAIT_S = 2.5
 _channels_lock = threading.Lock()
 _channels_seen = {"at": -1e9, "members": None, "states": {}}
-_sending = {}   # channel id -> when a message for it came in: busy here until the member has it
+_sending = {}   # channel id -> {"id", "started", "stopped", "sent"}, from when a message came in until the member has it
 _sending_lock = threading.Lock()
 
 
@@ -2846,12 +2953,29 @@ def _members_or_none():
         return {}
 
 
-def _start_sending(cid):
+def _start_sending(cid, turn_id=""):
     """Take the channel until the member has the message. False if another message is on its way."""
     with _sending_lock:
         if cid in _sending:
             return False
-        _sending[cid] = time.time()
+        _sending[cid] = {"id": turn_id, "started": time.time(), "stopped": False, "sent": False}
+        return True
+
+
+def _handoff(cid):
+    """About to give the message to the member. False if it was stopped first."""
+    with _sending_lock:
+        _sending[cid]["sent"] = True
+        return not _sending[cid]["stopped"]
+
+
+def _stop_before_handoff(cid, turn_id):
+    """Stop a message that hasn't left yet. False if there is none, or the member has it by now."""
+    with _sending_lock:
+        s = _sending.get(cid)
+        if s is None or s["sent"] or (turn_id and turn_id != s["id"]):
+            return False
+        s["stopped"] = True
         return True
 
 
@@ -2863,10 +2987,11 @@ def _stop_sending(cid):
 
 def _with_sending(cid, status):
     """A member's /status, busy too while a message for it is still being transcribed here."""
-    started = _sending.get(cid)
-    if started is None or status.get("busy"):
+    sending = _sending.get(cid)
+    if sending is None or status.get("busy"):
         return status
-    return {**status, "busy": True, "started": started, "elapsed": round(time.time() - started, 1), "phase": "decoding"}
+    started = sending["started"]
+    return {**status, "busy": True, "id": sending["id"], "started": started, "elapsed": round(time.time() - started, 1), "phase": "decoding"}
 
 
 def _member_state(member):

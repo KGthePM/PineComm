@@ -37,6 +37,11 @@
   #btn:focus { outline: 0; }
   /* taller than the button so the glow isn't cut off in a straight line */
   #pad { display: block; width: 100%; height: calc(100% + 72px); margin-top: -36px; pointer-events: none; }
+  /* stop (v2.36): in the pad's empty corner and out of the flow, so nothing moves under a finger when it comes and goes */
+  #stopbox { flex: none; position: relative; z-index: 2; height: 0; }
+  #stop { position: absolute; right: 16px; bottom: 2px; min-width: 60px; min-height: 44px; padding: 0 14px; color: var(--ink); background: #20272a; border: 1px solid #4a5254; }
+  #stop[hidden] { display: none; }
+  #stop:disabled { color: var(--dim); }
   #status {
     flex: none; position: relative; z-index: 1; min-height: 24px; padding: 0 16px; margin-top: 2px;
     text-align: center; font: 500 18px/1.25 var(--ui); color: var(--c); font-variant-numeric: tabular-nums;
@@ -199,7 +204,7 @@
 <body>
 <header>
   <h1>PineComm</h1>
-  <p><b id="ver">v2.35</b><span id="net"> &middot; tailnet only</span></p>
+  <p><b id="ver">v2.36</b><span id="net"> &middot; tailnet only</span></p>
   <button id="voice" aria-haspopup="dialog" aria-label="Voice">Voice</button>
   <button id="snd" aria-pressed="true">Sound on</button>
   <button id="cog" aria-haspopup="dialog" aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
@@ -209,6 +214,7 @@
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#8f9896" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
 <div id="pips" aria-hidden="true" hidden></div>
 <div id="btn" role="button" tabindex="0" aria-label="Hold to talk"><canvas id="pad"></canvas></div>
+<div id="stopbox"><button id="stop" hidden>Stop</button></div>
 <div id="status" role="status">Hold to talk</div>
 <button id="other" hidden></button>
 <div id="ask" role="alert"></div>
@@ -560,7 +566,7 @@ const autoBtn = document.getElementById('auto');
 function showAuto() {
   autoBtn.textContent = autoSpeak ? 'Auto-speak on' : 'Auto-speak off';
   autoBtn.setAttribute('aria-pressed', String(autoSpeak));
-  document.getElementById('tip').textContent = autoSpeak ? 'Hold the pad to interrupt' : 'Double-tap a reply to hear it';
+  document.getElementById('tip').textContent = autoSpeak ? 'Hold the pad to stop reading' : 'Double-tap a reply to hear it';
 }
 autoBtn.addEventListener('click', () => {
   autoSpeak = !autoSpeak;
@@ -680,7 +686,7 @@ async function syncReplies() {
       if (it.id && it.id === awaitId && !busy) {
         awaitId = null;
         const at = findTurn(it);
-        if (!it.error && Date.now() / 1000 - it.ts < 600) late = [entries[at + 1], it.spoken || it.reply];
+        if (!it.error && !it.stopped && Date.now() / 1000 - it.ts < 600) late = [entries[at + 1], it.spoken || it.reply];
       }
     }
     if (maxTs > since) localStorage.setItem(key, String(maxTs));
@@ -803,7 +809,7 @@ function renderChip() {
 }
 function clearPending() { pendingMedia = null; renderChip(); }
 
-function uploadFile(file, url, onProgress) {
+function uploadFile(file, url, signal, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
@@ -821,6 +827,8 @@ function uploadFile(file, url, onProgress) {
       } catch(err) { reject(new Error('upload failed ' + xhr.status)); }
     };
     xhr.onerror = () => reject(new Error('upload network error'));
+    xhr.onabort = () => reject(new Error('stopped'));
+    signal.addEventListener('abort', () => xhr.abort());
     xhr.ontimeout = () => reject(new Error('upload timed out'));
     xhr.send(file);
   });
@@ -902,23 +910,24 @@ function finish(msg) {
 
 // Switching channels never stops a turn: it marks it `gone`. The message still goes out, to the channel it was
 // meant for, but from then on send() may not touch the screen, and the answer comes in with that channel's next sync.
-let turn = null;            // this page's own turn on this channel: {c, gone, id, at: when it arrived there, ctl}
+let turn = null;            // this page's own turn on this channel: {c, gone, key: the id we gave it, id: once it arrived there, at: when, ctl, sent, stop}
 let closing = false;        // recorder stopped, its last chunk not in yet
 const unsent = new Set();   // channels (by chKey) with a gone message that hasn't arrived there yet
 
 async function send(blob) {
-  const me = turn = { c: cur, gone: false, id: null, ctl: null };
+  const key = [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const me = turn = { c: cur, gone: false, key, id: null, ctl: null, sent: false, stop: false };
   const file = pendingMedia;
   setBusy();
   awaitId = null;
   let turnId = null, answer = null, lastNews = Date.now(), notes = 0;
   const noteTimer = setInterval(() => {   // long silence: say it's still working
-    if (me.gone || !turnId || Date.now() - lastNews < NOTE_EVERY_MS) return;
+    if (me.gone || me.stop || !turnId || Date.now() - lastNews < NOTE_EVERY_MS) return;
     lastNews = Date.now();
     sayNote(NOTES[notes++ % NOTES.length]);
   }, 1000);
   let mediaInfo = null, replyStarted = false, themText = '';
-  let transcriptShown = false, ackEntry = null, serverError = false, ended = false;
+  let transcriptShown = false, ackEntry = null, serverError = false, ended = false, halted = false;
   // Give up on silence, not on total time: long jobs can take many minutes and
   // the server pings every 10s while Hermie works.
   const ctl = me.ctl = new AbortController();
@@ -928,16 +937,18 @@ async function send(blob) {
     const headers = {
       'Content-Type': blob.type.includes('mp4') ? 'audio/mp4' : blob.type.includes('ogg') ? 'audio/ogg' : 'audio/webm',
       'X-Pinecomm-Token': TOKEN,
+      'X-Pinecomm-Turn': key,
     };
     const turnBrain = localOn() ? 'local' : '';   // v2.27: which brain this whole turn belongs to
     if (turnBrain) { headers['X-Pinecomm-Brain'] = turnBrain; headers['X-Pinecomm-Local-Model'] = localModel; }
     if (file) {
       setStatus('Uploading 0%', 'thinking');
-      const up = await uploadFile(file, chPath('/media', me.c), pc => { if (!me.gone) setStatus('Uploading ' + pc + '%', 'thinking'); });
+      const up = await uploadFile(file, chPath('/media', me.c), ctl.signal, pc => { if (!me.gone && !me.stop) setStatus('Uploading ' + pc + '%', 'thinking'); });
       mediaInfo = { url: up.url, kind: up.kind, name: file.name };
       headers['X-Media-Url'] = up.url;
       headers['X-Media-Kind'] = up.kind;
     }
+    me.sent = true;
     alive(150000);   // upload + transcription
     const r = await fetch(chPath('/push', me.c), {
       method: 'POST',
@@ -955,7 +966,7 @@ async function send(blob) {
     if ((r.headers.get('Content-Type') || '').includes('json')) {
       const data = await r.json();
       if (data.error || me.gone) throw new Error(data.error || 'nothing heard');
-      if (!data.transcript) { const miss = data.reply || "Didn't catch that — try again."; finish(miss); sayNote(miss); return; }
+      if (!data.transcript) { const miss = data.reply || "Didn't catch that — try again."; finish(miss); if (!me.stop) sayNote(miss); return; }
       if (data.transcript) addEntry('you', data.transcript, mediaInfo);
       addEntry('them', data.reply || '(no reply)', null, null, turnBrain);
       finish();
@@ -986,9 +997,9 @@ async function send(blob) {
           lastNews = Date.now();
           clearPending();
           addEntry('you', ev.transcript, mediaInfo, ev.id);
-          startTicker('Thinking');
+          if (!me.stop) startTicker('Thinking');
         } else if (ev.type === 'ack') {
-          if (replyStarted || ackEntry) continue;
+          if (replyStarted || ackEntry || me.stop) continue;
           addEntry('them', ev.text, null, null, turnBrain);
           ackEntry = entries[entries.length-1];
           ackEntry.p = 1;
@@ -1014,6 +1025,13 @@ async function send(blob) {
           showAsk(ev.asking);
           if (ev.asking) startNudges();
           answer = { entry: streaming, text: ev.spoken || themText };
+        } else if (ev.type === 'stopped') {   // here, or on another device
+          ended = halted = true;
+          awaitId = null;
+          stopSpeak();
+          if (ackEntry) delete ackEntry.p;
+          if (replyStarted || ackEntry) updateLastText(ev.text);
+          else addEntry('them', ev.text, null, null, turnBrain);
         } else if (ev.type === 'error') {
           serverError = true;
           throw new Error(ev.error);
@@ -1021,13 +1039,14 @@ async function send(blob) {
       }
     }
     if (!ended) throw new Error('cut off');   // the other computer went away mid-answer
-    finish();
+    finish(halted ? 'Stopped' : '');
     if (answer && answer.entry && awaitId === turnId) autoRead(answer.entry, answer.text);
     // stream ended cleanly, but belt-and-braces: pull anything the relay
     // dropped (server records every finished turn; this fills gaps)
     syncReplies();
   } catch (e) {
     if (me.gone) { if (!me.id) notSent(me); return; }
+    if (me.stop && !me.sent) { finish('Stopped'); return; }   // it never left the phone; the photo stays attached
     stopTicker();
     if (mediaInfo) clearPending();   // upload already landed on the server
     if (replyStarted) updateLastText(themText + ' ⌁ interrupted');
@@ -1046,12 +1065,15 @@ async function send(blob) {
 
 // --- server-truth busy indicator (v2.1): polls GET /status so the page
 // knows about turns it never witnessed (reload / iOS backgrounding). ---
-let workTicker = null;
+let workTicker = null, serverTurn = '';   // the id of the turn /status talks about
 function showWork(st) {
   clearInterval(workTicker);
   serverPhase = st.phase || 'thinking';
+  serverTurn = st.id || '';
   const tick = () => {
     if (busy || holding) return;   // this page's own turn has its own status
+    if (stopping) { setStatus('Stopping'); return; }
+    if (Date.now() < noteUntil) return;
     const s = Math.max(0, Math.floor(Date.now() / 1000 - st.started));
     setStatus(who() + (st.phase === 'updating' ? ' is working on an update · ' : ' is working · ') + s + 's');
   };
@@ -1062,8 +1084,47 @@ function hideWork() {
   serverPhase = '';
   if (!workTicker) return;
   clearInterval(workTicker); workTicker = null;
-  if (!busy && !holding && / is working( on an update)? · \d+s$/.test(statusEl.textContent)) setStatus(idleText());
+  if (!busy && !holding && /^Stopping$| is working( on an update)? · \d+s$/.test(statusEl.textContent)) setStatus(idleText());
 }
+// --- stop (v2.36): works on any turn running on this channel, also one this page only watches ---
+const stopBtn = document.getElementById('stop');
+let noteUntil = 0;     // leave a "couldn't stop it" up this long
+let stopping = null;   // the turn being stopped: `turn`, or an id for one we only watch
+function showStop() {
+  const on = busy || (serverPhase && serverPhase !== 'updating');
+  if (!on || (stopping && stopping !== (turn || serverTurn))) stopping = null;
+  stopBtn.hidden = !on;
+  stopBtn.disabled = !!stopping;
+  stopBtn.textContent = stopping ? 'Stopping' : 'Stop';
+}
+stopBtn.addEventListener('click', async () => {
+  const me = turn, at = cur, what = stopping = me || serverTurn || 'any';
+  if (what === 'any') serverTurn = what;   // a version that gives no id
+  stopSpeak();
+  if (me) { me.stop = true; stopTicker(); }
+  setStatus('Stopping', 'thinking');
+  showStop();
+  if (me && !me.sent) { me.ctl.abort(); return; }   // still uploading the photo
+  let why = '', fails = 0;
+  while (true) {
+    try {
+      const res = await fetch(chPath('/stop', at), { method: 'POST', headers: { 'X-Pinecomm-Token': TOKEN }, signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({ id: me ? me.id || me.key : what === 'any' ? '' : what }) });
+      const got = await res.json();
+      if (!res.ok) { why = got.error || "Couldn't stop it"; break; }
+      if (got.stopped || !me) break;   // for one we watch, "nothing to stop" means it just ended
+    } catch (err) { if (++fails === 3) { why = "Couldn't stop it. Try again"; break; } }
+    await new Promise(r => setTimeout(r, 700));   // ours may still be on its way there: ask until it arrives or ends
+    if (stopping !== what) return;
+  }
+  if (!isCur(at)) return;
+  if (!why) { if (!me) pollStatus(); return; }   // brings the log up to date too
+  if (turn !== me) return;
+  stopping = null;
+  if (me) me.stop = false;
+  noteUntil = Date.now() + 5000;
+  showStop(); setStatus(why);
+});
 // --- memory switch (v2.14): the server holds the setting, so Siri uses it too ---
 const memBtns = [...document.querySelectorAll('#mem button')];
 let memSaving = false;
@@ -1276,6 +1337,7 @@ function chanState(c) {
   return !c.online ? 'off' : c.busy ? 'busy' : c.asking ? 'ask' : 'ready';
 }
 function showChans() {
+  showStop();
   const many = chans.length > 1 || cur.id !== '1';
   chanBtn.hidden = pips.hidden = !many;
   if (!many) { otherBtn.hidden = true; return; }
@@ -1367,7 +1429,7 @@ function switchTo(c) {
   }
   saveLog();
   kept[old] = { awaitId, media: pendingMedia };
-  clearInterval(workTicker); workTicker = null; serverPhase = '';
+  clearInterval(workTicker); workTicker = null; serverPhase = ''; stopping = null;
   if (clearArmed) { clearTimeout(clearArmed); clearArmed = null; document.getElementById('clear').textContent = 'Clear log'; }
   cur = c; keepChoice();
   const back = kept[chKey('')] || {};

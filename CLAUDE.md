@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.35)
+# PineComm — walkie-talkie radio (v2.36)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -132,6 +132,10 @@ question stay on the member. Not done yet: Siri picking a channel.
   with a speakable reply; every /reply body has `reply`; `bye` is present ONLY when
   the conversation should end (sign-off phrase, silence, unknown id).
   Build guide: `GET /guide` (`shortcut-guide.html`, `__TOKEN__` and `__BASE_URL__` injected per request).
+- `POST /stop {"id"}` (v2.36) — stops the running turn if it's that one (no id: whatever is running), returns `{"stopped": bool}`. `stop_turn` shuts the socket to the
+  model, which makes Hermes and Ollama drop the work (Ollama finishes its current prompt chunk first, ~10s), and the TurnJob then ends as usual: never free the slot from
+  anywhere else. Any new call to a model inside a turn must go through `_open_stoppable`. The turn is saved with `stopped: true`, isn't an error, and stays out of the recap.
+  The page picks the turn's id itself (`X-Pinecomm-Turn`), so it can stop one that is still being transcribed. `/ch/<id>/stop` holds back a message that hasn't left the hub, else asks the member.
 - `GET /status` — busy state from the in-flight TurnJob (`busy/started/elapsed/phase`) + `memory` + `asking`
 - `GET /replies?since=` — sync missed turns; `GET /manifest.json` — PWA manifest
 - Busy gate: /push, /text and /ask return 409 while a turn is in flight. Take the slot

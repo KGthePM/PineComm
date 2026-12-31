@@ -4,6 +4,7 @@
     python3 tests/fake_api.py --port 9642 --key test
 
 It echoes the message. One that contains "slow" takes 8 seconds, one with "ask me" is answered with a question.
+"hang" thinks forever and "ramble" talks forever, both until the caller hangs up (it prints "caller left").
 """
 import argparse
 import json
@@ -62,6 +63,17 @@ class Handler(BaseHTTPRequestHandler):
             reply = "Which one do you want, red or blue?"
         if "slow" in text.lower():
             time.sleep(8)
+        if "hang" in text.lower() or "ramble" in text.lower():
+            delta = {"content": "word "} if "ramble" in text.lower() else {"reasoning": "hmm"}
+            try:
+                while True:
+                    self.wfile.write(("data: %s\n\n" % json.dumps({"choices": [{"delta": delta}]})).encode())
+                    self.wfile.flush()
+                    time.sleep(0.2)
+            except OSError:
+                print("caller left", flush=True)
+                self.close_connection = True
+                return
         for word in reply.replace(" ", " \0").split("\0"):
             chunk = {"choices": [{"delta": {"content": word}}]}
             self.wfile.write(("data: %s\n\n" % json.dumps(chunk)).encode())

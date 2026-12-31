@@ -13,7 +13,7 @@ PineComm is a small web app made for iPhone. Your voice is transcribed on your o
 your assistant, and the answer streams back to the page. It was built for
 [Hermes Agent](https://github.com/NousResearch/hermes-agent), and the assistant is called "Hermie" throughout.
 
-- **Hold to talk**, or attach photos, videos and files.
+- **Hold to talk**, or attach photos, videos and files. **Stop** ends an answer that takes too long.
 - **Spoken answers:** double-tap a reply to hear it, or turn on auto-speak. Six voices to choose from.
 - **Survives a locked phone:** answers finish on the server and appear when you come back.
 - **Works with Siri:** a step-by-step Shortcut guide is built in at `/guide`.
