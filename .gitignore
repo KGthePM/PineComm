@@ -7,6 +7,8 @@ conversation.json*
 media/
 CLAUDE.local.md
 CLAUDE-REVIEW.md
+HANDOFF.md
+CHANNELS-PLAN.md
 .env
 .env.*
 
