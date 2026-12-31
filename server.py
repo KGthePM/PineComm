@@ -282,7 +282,7 @@ _MEDIA_NOTE = re.compile(r"\n\[[^\n]* attached a [^\n]*\]$")  # what _media_head
 WHISPER_MODEL = os.environ.get("PINECOMM_WHISPER_MODEL") or "base"
 WHISPER_WARM = os.environ.get("PINECOMM_WHISPER_WARM", "1") != "0"
 whisper_model = None
-_whisper_lock = threading.Lock()  # a message during the warm-up waits for that load
+_model_lock = threading.Lock()  # a message during the warm-up waits for that load
 
 # --- finished-turn store (background-survivable replies, v1.5) ---
 # Every completed brain answer is recorded here regardless of whether the
@@ -541,7 +541,7 @@ WHISPER_HOTWORDS = os.environ.get("PINECOMM_HOTWORDS", "Hermie PineComm")
 
 def get_model():
     global whisper_model
-    with _whisper_lock:
+    with _model_lock:
         if whisper_model is None:
             t0 = time.monotonic()
             from faster_whisper import WhisperModel
@@ -551,9 +551,41 @@ def get_model():
 
 
 _whisper_lock = threading.Lock()  # channels can send at the same time (v2.33); the CPU does one at a time
+HEAR_MAX_S = 300
 
 
-def transcribe(raw: bytes, suffix: str) -> str:
+class Stopped(Exception):
+    """The user stopped the turn while it was being transcribed."""
+
+
+def transcribe(raw: bytes, suffix: str, stopped=lambda: False) -> str:
+    """Speech to text. Raises Stopped soon after stopped() turns true, and TimeoutError after
+    HEAR_MAX_S: whatever goes wrong in there, the turn's slot must come free."""
+    out, give_up = {}, threading.Event()
+
+    def work():
+        try:
+            out["text"] = _hear(raw, suffix, give_up)
+        except Exception as e:  # noqa: BLE001 - raised again below
+            out["error"] = e
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    end = time.monotonic() + HEAR_MAX_S
+    while t.is_alive():
+        t.join(0.1)
+        if stopped():
+            give_up.set()
+            raise Stopped()
+        if time.monotonic() > end:
+            give_up.set()
+            raise TimeoutError("it took more than %d minutes" % (HEAR_MAX_S // 60))
+    if "error" in out:
+        raise out["error"]
+    return out["text"]
+
+
+def _hear(raw, suffix, give_up):
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "in" + suffix)
         with open(src, "wb") as f:
@@ -568,8 +600,15 @@ def transcribe(raw: bytes, suffix: str) -> str:
         import numpy as np
         audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
         with _whisper_lock:
+            if give_up.is_set():
+                return ""
             segments, _ = get_model().transcribe(audio, vad_filter=True, hotwords=WHISPER_HOTWORDS)
-            return " ".join(s.text for s in segments).strip()
+            words = []
+            for s in segments:  # each one is worked out as we ask for it
+                if give_up.is_set():
+                    break
+                words.append(s.text)
+            return " ".join(words).strip()
 
 
 def chat_stream(text, image_b64=None, on_tool=None, local="", slot=None):
@@ -810,6 +849,7 @@ def _release_slot(state):
 # --- stop button (v2.36): hang up on the model. Ollama and Hermes both drop the work when
 # their client goes away. The turn's own thread then ends it as usual and frees the slot. ---
 STOPPED = "⌁ stopped"
+STOPPED_EARLY = b'{"transcript":"","reply":"Stopped","stopped":true}'  # before there was a transcript
 
 
 def stop_turn(turn_id=""):
@@ -1479,7 +1519,10 @@ class Handler(BaseHTTPRequestHandler):
             ctype = self.headers.get("Content-Type", "")
             suffix = next(("." + t for t in ("mp4", "ogg", "webm") if t in ctype), ".bin")
             try:
-                text = transcribe(raw, suffix)
+                text = transcribe(raw, suffix, lambda: _sending[cid]["stopped"])
+            except Stopped:
+                self._send(200, STOPPED_EARLY, "application/json")
+                return None
             except Exception as e:  # noqa: BLE001 - it failed here, so it goes in neither log
                 traceback.print_exc()
                 self._send(500, json.dumps({"error": "transcribe failed: %s" % e}).encode(), "application/json")
@@ -1494,7 +1537,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._turn_id():
             headers["X-Pinecomm-Turn"] = self._turn_id()
         if not _handoff(cid):
-            self._send(200, b'{"transcript":"","reply":"Stopped","stopped":true}', "application/json")
+            self._send(200, STOPPED_EARLY, "application/json")
             return None
         conn = None
         try:
@@ -2044,7 +2087,10 @@ class Handler(BaseHTTPRequestHandler):
             job = None
             try:
                 try:
-                    text = transcribe(raw, suffix)
+                    text = transcribe(raw, suffix, lambda: slot["stopped"])
+                except Stopped:
+                    self._send(200, STOPPED_EARLY, "application/json")
+                    return
                 except Exception as e:  # noqa: BLE001
                     print("transcribe failed:", flush=True)
                     traceback.print_exc()

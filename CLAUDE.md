@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.36)
+# PineComm — walkie-talkie radio (v2.37)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -176,6 +176,8 @@ question stay on the member. Not done yet: Siri picking a channel.
   URL Encode action, or the rest of the text and the token vanish (403).
 - The box cannot reach its own ts.net name — test with `curl --resolve` to the
   tailnet IP (<tailnet-ip>).
+- `_model_lock` (loading) and `_whisper_lock` (using) are two locks on purpose. In v2.34-v2.36 they shared a name, and every voice message hung forever in `decoding`.
+  Tests that replace `transcribe` can't see that: send one real recording to `/push` before every release (an mp3 from `/speak` will do).
 - Whisper mishears names: add them to `PINECOMM_HOTWORDS` in `config.env`.
 - Never put new files in `media/` — a 30-day prune wipes it at startup.
 - House style: bump the version stamp (`id="ver">vX.Y`) on any UI change;

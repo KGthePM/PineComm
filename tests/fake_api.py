@@ -8,6 +8,7 @@ It echoes the message. One that contains "slow" takes 8 seconds, one with "ask m
 """
 import argparse
 import json
+import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -63,8 +64,9 @@ class Handler(BaseHTTPRequestHandler):
             reply = "Which one do you want, red or blue?"
         if "slow" in text.lower():
             time.sleep(8)
-        if "hang" in text.lower() or "ramble" in text.lower():
-            delta = {"content": "word "} if "ramble" in text.lower() else {"reasoning": "hmm"}
+        endless = re.search(r"\b(hang|ramble)\b", text.lower())  # whole words: "change" is not "hang"
+        if endless:
+            delta = {"content": "word "} if endless.group(1) == "ramble" else {"reasoning": "hmm"}
             try:
                 while True:
                     self.wfile.write(("data: %s\n\n" % json.dumps({"choices": [{"delta": delta}]})).encode())
