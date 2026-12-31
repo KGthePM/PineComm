@@ -525,6 +525,10 @@ _say_current = None  # the turn /next reports on; None when nothing is pending
 # speak updates while working. The flag file appears on the first /next call;
 # until then /say keeps the old one-answer behaviour.
 SAY_LOOP_FLAG = os.path.join(APP_DIR, "say_loop.flag")
+# Hands-free answers (v2.21): the Shortcut's /next link carries talk=1, and an If that
+# finds SAY_YOUR_TURN runs the Shortcut again to listen. Same kind of flag as above.
+SAY_TALK_FLAG = os.path.join(APP_DIR, "say_talk.flag")
+SAY_YOUR_TURN = "Your turn"  # the If in the guide looks for exactly this
 SAY_FIRST_S = 4      # answers faster than this get no spoken update
 SAY_NEXT_S = 10      # gap between updates
 SAY_REPEATS = 10     # must match the Repeat count in the guide
@@ -641,6 +645,7 @@ class TurnJob:
         self.started = time.time()
         self.tool = ""          # latest tool the brain started
         self.delivered = False  # /say and /next: did the phone get the answer?
+        self.turn_offered = False  # "Your turn" said for this question
         self.fillers = self.nexts = 0
         self._tool_marks = []  # len(self.reply) each time a tool started
         self._state = state
@@ -673,9 +678,11 @@ class TurnJob:
         return next((p for p in reversed(parts) if p), "")
 
     def aloud(self):
-        """What Siri says. Its run ends after this, so a question needs a way to answer."""
+        """What Siri says. A question needs a way to answer: "Your turn" on the next
+        /next call, or running the Shortcut again when there won't be one."""
         text = self.spoken() or "Hermie didn't answer. Try again."
-        return text + (" Run me again to answer." if self.asking else "")
+        hands_free = os.path.exists(SAY_TALK_FLAG) and self.nexts < SAY_REPEATS
+        return text + (" Run me again to answer." if self.asking and not hands_free else "")
 
     def _ack(self):
         """Tell the page "on it", once, and only while there is no answer yet."""
@@ -851,6 +858,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             _last_say = job
         job.nexts = 0
+        job.delivered = job.turn_offered = False  # "answer" replays the question, then listens
         _say_current = job
         if os.path.exists(SAY_LOOP_FLAG):
             # The Shortcut polls /next: answer fast or say what's happening.
@@ -863,11 +871,18 @@ class Handler(BaseHTTPRequestHandler):
                 return "On it. This one needs more time. Run me again in a minute and say: answer.", None
         return prefix + job.aloud(), job
 
-    def _next(self):
+    def _next(self, talk=False):
         """Follow-up inside the Shortcut's Repeat: the answer, a spoken update,
-        or silence once there is nothing left to say."""
+        "Your turn" once after a question (talk=1 only), or silence once there
+        is nothing left to say."""
         job = _say_current
-        if job is None or job.delivered:
+        if job is None:
+            return SAY_SILENCE, None
+        if job.delivered:
+            # Only while it's still the open question: the page may have answered it.
+            if talk and job.asking and not job.turn_offered and _question_open() == job.asking:
+                job.turn_offered = True
+                return SAY_YOUR_TURN, None
             return SAY_SILENCE, None
         job.nexts += 1
         # The last repeat holds on longer: it is the final chance to speak the answer.
@@ -933,7 +948,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not os.path.exists(SAY_LOOP_FLAG):
                 open(SAY_LOOP_FLAG, "w").close()
-            self._send_spoken(*self._next())
+            talk = qs.get("talk", [""])[0] == "1"
+            if talk and not os.path.exists(SAY_TALK_FLAG):
+                open(SAY_TALK_FLAG, "w").close()
+            self._send_spoken(*self._next(talk))
         elif self.path.startswith("/ask"):
             # GET /ask?text=...&token=... (v2.5): Shortcuts kept flipping the
             # Method to GET, so accept a GET variant too — same async {"id"}.

@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.20)
+# PineComm — walkie-talkie radio (v2.21)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -24,7 +24,7 @@ Tailnet-only. Never funnel it; never expose ports.
 - Questions back (v2.17): a reply whose last two sentences hold a "?" (`_asks`) stores that question as `asking` in `conversation.json` ("" when none). The
   question ends the turn and the answer is the next turn: never hold a turn open for it, that blocks the slot. While open, the
   conversation lasts 24h/36 turns in both memory modes, `/status` and `done` carry `asking` (blue `#ask` card, 2h),
-  and /say accepts one-word answers and ends the question with "Run me again to answer."
+  and /say accepts one-word answers and ends the question with "Run me again to answer." (dropped with hands-free, below).
   The page chimes after any read-aloud, then reminds once after 25s (own turns only, follows Sound on/off). A failed turn leaves the question open. The asking rule itself is in the prompt.
 - `memory_mode.txt` (v2.14) — `quick` or `deep` (default), set by the page switch, `POST /memory`
   or by saying "quick/deep memory". Quick: current conversation only. Deep: also the recap, plus
@@ -62,6 +62,10 @@ curl -sk --resolve <host>:8447:<tailnet-ip> \
   answer, a spoken update every ~10s, or a space once done. The first call creates
   `say_loop.flag`, which makes /say return within ~4s; delete the flag if the Repeat is removed.
   An answer the phone hung up on is offered again on silence or a similar question (10 min).
+- Hands-free answers (v2.21): the link is `/next?token=...&talk=1`. After a question has been delivered, the next `talk=1`
+  call returns "Your turn" once, and the Shortcut's If (contains `Your turn`) runs the Shortcut again to listen. The first such call
+  creates `say_talk.flag`, which drops "Run me again to answer." except on the 10th repeat, when no call is left to say "Your turn".
+  To undo: put the old link back, remove the If, delete the flag. Don't reword "Your turn" without changing the guide and the Shortcut.
 - Old Shortcut loop contract (v2.6, still works): /ask 400 (empty) and 409 (busy) also carry an `id`
   with a speakable reply; every /reply body has `reply`; `bye` is present ONLY when
   the conversation should end (sign-off phrase, silence, unknown id).

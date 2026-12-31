@@ -170,7 +170,7 @@
 </head>
 <body>
 <h1>Talk to Hermie with Siri</h1>
-<p class="sub">Already made it? <a href="#updates" style="color:var(--amber)">Jump to the new steps (8 to 12)</a>. Starting fresh? Begin at step 1.</p>
+<p class="sub">Already made it? <a href="#handsfree" style="color:var(--amber)">Jump to the new steps (13 to 17)</a>. Starting fresh? Begin at step 1.</p>
 <div class="panel"><p>After step 7:</p>
 <div class="blk">🎤 Dictate text</div><div class="blk">🔗 <b>Encode</b> <span class="v">Dictated Text</span></div><div class="blk">⬇️ Get contents of <b>https://…&amp;text=</b><span class="v">URL Encoded Text</span></div><div class="blk">🔊 Speak <span class="v">Contents of URL</span></div></div>
 <div class="progress"><div class="plabel" id="plabel"></div><div class="bar"><div class="fill" id="fill"></div></div></div>
@@ -217,7 +217,7 @@
   <ol><li>Tap <strong>▶</strong> at the bottom right.</li><li>Say: <em>“Radio check, can you hear every word?”</em></li><li>If your iPhone asks for permission, tap <strong>Allow</strong>.</li><li>Hermie answers out loud.</li><li>Now try: <em>“Hey Siri, Hermie.”</em></li></ol><p>Works? You can delete <em>Old one</em>.</p>
   <button class="donebtn">Done ✓</button>
 </div>
-<h2 id="updates">New: hear updates while Hermie works</h2>
+<h2 id="updates">Hear updates while Hermie works</h2>
 <p>Hermie will say things like “Hold on, looking that up” instead of going quiet. Open your <strong>Hermie</strong> shortcut. Keep the 4 actions you have and add 3 more below them.</p>
 <div class="card" data-step="8">
   <span class="stepnum">8</span>
@@ -250,6 +250,39 @@
   <ol><li>Tap <strong>▶</strong> and say: <em>“Radio check, can you hear every word?”</em> This first run switches updates on.</li><li>When it finishes, tap <strong>▶</strong> again and say: <em>“What’s the weather tomorrow?”</em></li><li>You should hear a short update, then the answer.</li></ol>
   <button class="donebtn">Done ✓</button>
 </div>
+<h2 id="handsfree">New: answer Hermie hands-free</h2>
+<p>When Hermie asks you something, your iPhone says “Your turn” and listens again. No need to say “Hey Siri, Hermie” each time. You need steps 8 to 12 first.</p>
+<div class="card" data-step="13">
+  <span class="stepnum">13</span>
+  <div class="steptitle">Swap the second link</div>
+  <p><strong>First, tap this box to copy it:</strong></p><button class="copy" data-copy="__BASE_URL__/next?token=__TOKEN__&amp;talk=1">__BASE_URL__/next?token=__TOKEN__&amp;talk=1</button>
+<span class="copied">Copied!</span><ol><li>Open your <strong>Hermie</strong> shortcut.</li><li>Find the <strong>Get Contents of URL</strong> that is <strong>inside the Repeat</strong>. Leave the first one alone.</li><li>Tap its link and delete all of it.</li><li>Press and hold in the empty spot, then tap <strong>Paste</strong>.</li><li>Tap <strong>Done</strong>.</li></ol><p class="see">The link should now end in <span class="type">&amp;talk=1</span></p>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="14">
+  <span class="stepnum">14</span>
+  <div class="steptitle">Add a Text box</div>
+  <p class="if">Already added an If and got stuck? Tap its <strong>✕</strong> to delete it first.</p><ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">text</span> and tap the action called just <strong>Text</strong>. It lands at the very bottom.</li><li>Press and hold it, then drag it <strong>right under the second Speak, still above End Repeat</strong>.</li><li>Tap inside the empty Text box. In the row above the keyboard, tap <strong>Select Variable</strong>.</li><li>Tap the <strong>Contents of URL</strong> that sits under the link <strong>inside the Repeat</strong> (the link ending in &amp;talk=1).</li><li>Tap <strong>Done</strong>. Don’t type anything else in the box.</li></ol><p class="if">The name in the Text box should match the one in the second Speak, whatever yours is called.</p><p class="see">You should now see, at the bottom:</p><div class="blk" style="margin-left:0.0rem">🔁 Repeat <b>10 times</b></div><div class="blk" style="margin-left:1.2rem">⬇️ Get contents of <b>__BASE_URL__/next?token=…&amp;talk=1</b></div><div class="blk" style="margin-left:1.2rem">🔊 Speak <span class="v">Contents of URL</span></div><div class="blk" style="margin-left:1.2rem">📄 Text: <span class="v">Contents of URL</span></div><div class="blk" style="margin-left:0.0rem">🔁 End Repeat</div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="15">
+  <span class="stepnum">15</span>
+  <div class="steptitle">Add the If</div>
+  <ol><li>Tap <strong>Search Actions</strong>.</li><li>Type <span class="type">if</span> and tap <strong>If</strong>.</li><li>Press and hold <strong>If</strong>, then drag it <strong>right under the Text box</strong>. <em>Otherwise</em> and <em>End If</em> must be above <em>End Repeat</em> too.</li><li>Tap the first blue part and choose <strong>Text</strong> (the box from step 14).</li><li>Tap the next blue part and choose <strong>contains</strong>.</li><li>In the last part, type <span class="type">Your turn</span></li></ol><p class="if">See <em>File Size</em>, <em>MB</em> or <em>has any value</em>? The first blue part isn’t the Text box. Tap it and choose <strong>Text</strong>.</p><p class="if">See an extra empty <em>Condition</em> row? Tap its <strong>−</strong>.</p><p class="see">You should now see, at the bottom:</p><div class="blk" style="margin-left:0.0rem">🔁 Repeat <b>10 times</b></div><div class="blk" style="margin-left:1.2rem">⬇️ Get contents of <b>__BASE_URL__/next?token=…&amp;talk=1</b></div><div class="blk" style="margin-left:1.2rem">🔊 Speak <span class="v">Contents of URL</span></div><div class="blk" style="margin-left:1.2rem">📄 Text: <span class="v">Contents of URL</span></div><div class="blk" style="margin-left:1.2rem">❓ <b>If</b> <span class="v">Text</span> <b>contains</b> Your turn</div><div class="blk" style="margin-left:1.2rem">Otherwise</div><div class="blk" style="margin-left:1.2rem">End If</div><div class="blk" style="margin-left:0.0rem">🔁 End Repeat</div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="16">
+  <span class="stepnum">16</span>
+  <div class="steptitle">Make it listen again</div>
+  <ol><li>Tap <strong>Search Actions</strong>, type <span class="type">run shortcut</span> and tap <strong>Run Shortcut</strong>.</li><li>Tap its blue part and choose <strong>this same shortcut</strong> (Hermie, or whatever you named yours).</li><li>Tap <strong>Search Actions</strong>, type <span class="type">stop</span> and tap <strong>Stop This Shortcut</strong>.</li><li>Drag <strong>Run Shortcut</strong> to just under <strong>If</strong>, above <strong>Otherwise</strong>.</li><li>Drag <strong>Stop This Shortcut</strong> to just under <strong>Run Shortcut</strong>.</li></ol><p class="see">You should now see, at the bottom:</p><div class="blk" style="margin-left:1.2rem">❓ <b>If</b> <span class="v">Text</span> <b>contains</b> Your turn</div><div class="blk" style="margin-left:2.4rem">▶️ Run <span class="v">Hermie</span></div><div class="blk" style="margin-left:2.4rem">⏹ Stop this shortcut</div><div class="blk" style="margin-left:1.2rem">Otherwise</div><div class="blk" style="margin-left:1.2rem">End If</div><div class="blk" style="margin-left:0.0rem">🔁 End Repeat</div>
+  <button class="donebtn">Done ✓</button>
+</div>
+<div class="card" data-step="17">
+  <span class="stepnum">17</span>
+  <div class="steptitle">Test it hands-free</div>
+  <ol><li>Say <em>“Hey Siri, Hermie”</em>, then: <em>“Ask me to pick a color, then tell me what I picked.”</em></li><li>Hermie asks. Wait for <em>“Your turn”</em>, then answer.</li><li>Hermie should answer without you starting it again.</li><li>Try it once more with your iPhone locked.</li></ol><p class="if">If your iPhone asks to let Hermie run a shortcut, tap <strong>Allow</strong>. The very first time, you may also hear “Run me again to answer.” before “Your turn”.</p><p>To stop at any time, stay quiet or say <em>“bye”</em>.</p>
+  <button class="donebtn">Done ✓</button>
+</div>
 <button class="reset" id="reset">Reset progress</button>
 <h2>Extra: just say “Hey Hermie”</h2>
 <div class="panel"><p>This lets you skip “Hey Siri”. Do it after the test in step 7 works.</p>
@@ -260,14 +293,16 @@
 <div class="panel"><p>So you know when to start talking:</p>
 <ol style="margin-left:1.3rem"><li>Open the <strong>Hermie</strong> shortcut.</li><li>Tap <strong>Search Actions</strong>, type <span class="type">speak</span> and tap <strong>Speak Text</strong>. It lands at the bottom.</li><li>In that new one, delete the blue part and type <span class="type">Go ahead</span></li><li>Tap its <strong>&gt;</strong> arrow and make sure <strong>Wait Until Finished</strong> is on.</li><li>Press and hold it, then drag it to the very top, above <strong>Dictate Text</strong>.</li></ol></div>
 <h2>Good to know</h2>
-<div class="panel"><p><em>One message per run.</em> To say something else, say “Hey Siri, Hermie” again.</p>
+<div class="panel"><p><em>One message per run.</em> To say something else, say “Hey Siri, Hermie” again. With steps 13 to 17, a question from Hermie keeps it going.</p>
 <p><em>Slow answers.</em> With the updates added, Hermie can take about 2 minutes. If it takes longer, run it again later and just say <em>“answer”</em>. It’s in the PineComm app too.</p></div>
 <h2>If something goes wrong</h2>
 <div class="panel"><h3>“I only got one word”</h3><p>Go back to step 5. The pill at the end must be <strong>URL Encoded Text</strong>.</p>
 <h3>“I didn’t hear anything”</h3><p>Try again first. If it keeps happening, the pill is missing from the end of the link. Go back to step 5.</p>
 <h3>“The link is wrong”</h3><p>Delete the whole link in step 5, then copy and paste it again.</p>
 <h3>Went silent, no answer</h3><p>Run it again and stay quiet, or ask the same thing. Hermie gives you the answer you missed.</p>
-<h3>“The second link is wrong”</h3><p>Copy the link in step 9 again.</p>
+<h3>“The second link is wrong”</h3><p>Copy the link in step 9 again (step 13 if you did the hands-free steps).</p>
+<h3>Says “Your turn” but doesn’t listen</h3><p>Check steps 14 to 16. The Text box must hold the <em>Contents of URL</em> from inside the Repeat, the If must use that <em>Text</em>, and <em>Run Hermie</em> must be between If and Otherwise.</p>
+<h3>Asks something but never says “Your turn”</h3><p>The link inside the Repeat must end in <span class="type">&amp;talk=1</span>. Copy it from step 13.</p>
 <h3>“I’m still on the last one”</h3><p>Hermie is busy. Wait a minute.</p>
 <h3>Could not connect, or connection lost</h3><p>Open <strong>Tailscale</strong> and make sure it says Connected.</p></div>
 <a class="totop" href="#top">↑ Back to top</a>

@@ -9,12 +9,14 @@ CLAUDE.local.md
 CLAUDE-REVIEW.md
 HANDOFF.md
 CHANNELS-PLAN.md
+mockups/
 .env
 .env.*
 
 # Runtime state
 memory_mode.txt
 say_loop.flag
+say_talk.flag
 
 # Python
 .venv/
