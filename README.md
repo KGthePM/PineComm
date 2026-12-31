@@ -18,7 +18,7 @@ your assistant, and the answer streams back to the page. It was built for
 - **Survives a locked phone:** answers finish on the server and appear when you come back.
 - **Works with Siri:** a step-by-step Shortcut guide is built in at `/guide`.
 - **Quick or deep memory:** stay in the current chat, or also search long-term memory.
-- **A backup when your assistant is down:** switch to a small [Ollama](https://ollama.com) model on the same computer. Chat only.
+- **A backup when your assistant is down:** switch to an [Ollama](https://ollama.com) model on the same computer, and pick which one. Chat only.
 - **Small:** one Python file, one HTML file, two Python packages.
 - **One command to install**, and a `doctor` that says what's wrong.
 

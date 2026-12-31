@@ -1,4 +1,4 @@
-# PineComm — walkie-talkie radio (v2.27)
+# PineComm — walkie-talkie radio (v2.28)
 
 Hold-to-talk voice web app (iPhone-first): voice in → Hermie brain → streamed reply.
 Tailnet-only. Never funnel it; never expose ports.
@@ -37,9 +37,13 @@ Tailnet-only. Never funnel it; never expose ports.
   (`config.env.example` lists the settings; without `prompt.txt`, `DEFAULT_PROMPT` in server.py is used).
   This repo is public: names, hostnames, IPs and chat ids go in these files or `CLAUDE.local.md`, never in tracked ones.
 - Local model (v2.27): the page's Hermie/Local button sends `X-Pinecomm-Brain: local` (`/ask` also takes `brain=local`) and `chat_stream` asks Ollama
-  (`PINECOMM_LOCAL_BASE`, `PINECOMM_LOCAL_MODEL`) with `LOCAL_SYSTEM` and the last 12 messages. Manual, per device, no tools; never switch to it automatically.
+  (`PINECOMM_LOCAL_BASE`) with `LOCAL_SYSTEM` and the last 12 messages. Manual, per device, no tools; never switch to it automatically.
   It needs `"reasoning_effort": "none"`: Ollama ignores `"think": false` on `/v1`, and the answer comes back empty after ~40s.
-  Its turns join the same conversation and get `brain: "local"` in `replies.json`. `GET /local` says if the model is there; the button stays hidden if not.
+  Its turns join the same conversation and get `brain: "local"` in `replies.json`. `GET /local` lists the installed models; the button stays hidden if there are none.
+- Local model picker (v2.28): `_KNOWN_LOCAL` in server.py is the list (first = default); `PINECOMM_LOCAL_MODEL` replaces it (one model, or several with commas).
+  Saved per device, sent as `X-Pinecomm-Local-Model` (`/ask`: `model=`); one that isn't listed and installed falls back to the default. While Local is on, the
+  picker takes the memory switch's place. Test a model on safety questions before listing it: `qwen3.5:2b`, the v2.27 default, said to go on the roof in a tornado.
+  The safety facts in `LOCAL_SYSTEM` are there because every model got some wrong from memory (generator in a closed garage): keep them, and retest after changing them.
 - Startup (v2.22): `serve()` binds first (port taken = one line, exit 2), then makes the token, prunes `media/` and starts two
   threads: `check_assistant()` logs one line, and the speech model loads (`PINECOMM_WHISPER_WARM=0` turns that off,
   `PINECOMM_WHISPER_MODEL` picks the model). Importing server.py must stay free of side effects: put startup work in `serve()`.

@@ -130,7 +130,17 @@ for _path in () if API_KEY else (os.path.expanduser("~/.hermes/.env"),):
 # X-Pinecomm-Brain: local header (the page's Hermie/Local toggle). No tools, no
 # long-term memory, no vision.
 LOCAL_BASE = os.environ.get("PINECOMM_LOCAL_BASE", "http://127.0.0.1:11434")
-LOCAL_MODEL = os.environ.get("PINECOMM_LOCAL_MODEL", "qwen3.5:2b")
+# The models the page offers (v2.28), default first. PINECOMM_LOCAL_MODEL replaces the
+# list: one model, or several separated by commas. Only installed ones are shown.
+_KNOWN_LOCAL = {
+    "gemma4:e2b": ("Gemma E2B", "Best all-round"),
+    "phi4-mini:latest": ("Phi Mini", "Fastest. Can sound like it did something it can't"),
+    "gemma4:e4b": ("Gemma E4B", "Bigger and slower"),
+}
+LOCAL_MODELS = [
+    {"key": k, "name": _KNOWN_LOCAL.get(k, (k,))[0], "about": _KNOWN_LOCAL.get(k, ("", ""))[1]}
+    for k in dict.fromkeys(
+        m.strip() for m in (os.environ.get("PINECOMM_LOCAL_MODEL") or ",".join(_KNOWN_LOCAL)).split(",") if m.strip())]
 LOCAL_HISTORY = 12  # messages it gets: a long conversation takes a CPU too long to read
 
 CHAT_TIMEOUT_S = 110
@@ -166,23 +176,31 @@ def check_assistant():
     return "ok", "the assistant at %s answered and knows the model %s" % (API_BASE, API_MODEL)
 
 
-def check_local():
-    """Can the local model answer? Returns (ok, message). Lists models only, never loads one."""
+def local_models():
+    """Which of LOCAL_MODELS are installed? Returns (models, message). Lists only, never loads one."""
     try:
         with urllib.request.urlopen(LOCAL_BASE + "/v1/models", timeout=CHECK_TIMEOUT_S) as resp:
             models = [str(m["id"]) for m in json.load(resp)["data"] or ()]
     except Exception as e:  # noqa: BLE001 - it's optional, so every reason is the same to us
-        return False, "no local model at %s (%s)" % (LOCAL_BASE, getattr(e, "reason", e))
-    if LOCAL_MODEL not in models:
-        return False, 'the local model "%s" isn\'t installed at %s' % (LOCAL_MODEL, LOCAL_BASE)
-    return True, "the local model %s is ready" % LOCAL_MODEL
+        return [], "no local model at %s (%s)" % (LOCAL_BASE, getattr(e, "reason", e))
+    found = [m for m in LOCAL_MODELS if m["key"] in models]
+    if not found:
+        return [], "no local model installed at %s (looked for %s)" % (
+            LOCAL_BASE, ", ".join(m["key"] for m in LOCAL_MODELS))
+    return found, "local models ready: %s" % ", ".join(m["key"] for m in found)
 
 
-def _plain_error(e, local=False):
-    """A failed turn's reason, in words for the page."""
+def pick_local(wanted):
+    """The model to use: the one asked for if it's on the list and installed, else the first that is."""
+    keys = [m["key"] for m in local_models()[0]] or [m["key"] for m in LOCAL_MODELS]
+    return wanted if wanted in keys else keys[0]
+
+
+def _plain_error(e, local=""):
+    """A failed turn's reason, in words for the page. local: the local model's name, if it was one."""
     if local:
         if isinstance(e, urllib.error.HTTPError):
-            return "the local model %s gave an error (HTTP %d)" % (LOCAL_MODEL, e.code)
+            return "the local model %s gave an error (HTTP %d)" % (local, e.code)
         if isinstance(e, urllib.error.URLError):
             return "can't reach the local model at %s. Is Ollama running?" % LOCAL_BASE
     if isinstance(e, urllib.error.HTTPError):
@@ -228,10 +246,27 @@ LOCAL_SYSTEM = (
     "most 3 short conversational sentences, spoken style. No markdown, no "
     "emoji, and don't end with an offer or a question. The text may be a voice "
     "transcript with small errors; infer intent generously. "
-    "Hermie is the full assistant, and earlier replies may be Hermie's. If you are "
-    "asked to do something (send, call, remind, look up, check), say you can't "
-    "from here and to switch back to Hermie. Never say you did it or will do it. "
-    "Otherwise just answer, without mentioning Hermie."
+    "Hermie is the full assistant but may be unreachable right now, and earlier "
+    "replies may be Hermie's. So answer every question yourself, from what you "
+    "know, with specific steps and numbers. For anything about safety, give the "
+    "standard official advice, and say so if you aren't sure. Only when asked to "
+    "do something (send, call, remind) or for live information (weather, news, "
+    "where a storm is), say you can't from here and that it needs Hermie. Never "
+    "say you did it or will do it, and never guess live information.\n"
+    # Small models get these wrong from memory ("keep the garage door closed"), and
+    # an outage is when they'd be asked (v2.28). Standard US advice: CDC, FEMA, EPA, USDA.
+    "Safety facts. Use these when they apply, and never contradict them:\n"
+    "- Danger to life: call 911. If a call fails, try a text to 911.\n"
+    "- Generators, grills and camp stoves: outdoors only, at least 20 feet from doors and "
+    "windows. Never in a house, garage or carport, even with the door open: carbon monoxide kills.\n"
+    "- Tornado: basement, or a small inside room on the lowest floor, away from windows. Get low "
+    "and cover your head. Leave a mobile home for a sturdy building.\n"
+    "- Flood: go to higher ground. Never walk or drive through flood water.\n"
+    "- Power line down: stay at least 35 feet away. If it's on your car, stay inside and call 911. "
+    "Only if the car is on fire, jump clear without touching car and ground together, and shuffle away.\n"
+    "- Power out: food in a closed fridge is safe for 4 hours. A closed freezer lasts 48 hours if full, 24 if half full.\n"
+    "- Unsafe water: boil it hard for 1 minute (3 minutes above 6,500 feet). Can't boil: 8 drops of "
+    "plain unscented 6% bleach per gallon, or 6 drops of 8.25%, then wait 30 minutes."
 )
 _MEDIA_NOTE = re.compile(r"\n\[[^\n]* attached a [^\n]*\]$")  # what _media_headers adds
 
@@ -524,11 +559,11 @@ def transcribe(raw: bytes, suffix: str) -> str:
         return " ".join(s.text for s in segments).strip()
 
 
-def chat_stream(text, image_b64=None, on_tool=None, local=False):
+def chat_stream(text, image_b64=None, on_tool=None, local=""):
     """Yield reply deltas from the brain (OpenAI SSE streaming).
     image_b64: optional base64 JPEG — sent as a vision part so the brain sees it.
     on_tool: called with the tool name each time the brain starts a tool (hermes.tool.progress).
-    local=True: the chat-only fallback model on this box (Ollama), not Hermie.
+    local: a chat-only fallback model on this box (Ollama) to use instead of Hermie.
     The conversation keeps only a text stub so old turns don't replay megabytes of base64."""
     _roll_convo()
     # No "[PineComm]" tag on messages: Hermes searches its memory with this exact
@@ -543,12 +578,13 @@ def chat_stream(text, image_b64=None, on_tool=None, local=False):
             {**m, "content": _MEDIA_NOTE.sub("\n[sent an attachment you can't open]", m["content"])}
             for m in messages[1:][-LOCAL_HISTORY - 1:]]
         payload = {
-            "model": LOCAL_MODEL,
+            "model": local,
             "messages": messages,
             "stream": True,
             # Or a thinking model spends a minute on `reasoning` and `content` stays empty.
             # Ollama's own "think": false is ignored on /v1.
             "reasoning_effort": "none",
+            "temperature": 0.3,  # facts over flair
         }
         req = urllib.request.Request(
             LOCAL_BASE + "/v1/chat/completions", data=json.dumps(payload).encode(),
@@ -761,12 +797,12 @@ class TurnJob:
     answer for the page to sync later. Takes over a slot from _claim_slot
     and always releases it."""
 
-    def __init__(self, state, text, image_b64=None, bye=False, local=False):
+    def __init__(self, state, text, image_b64=None, bye=False, local=""):
         self.id = secrets.token_hex(8)
         self.text = text
         self.bye = bye  # tells the Shortcut loop to end after this reply
         self.image_b64 = image_b64
-        self.local = local  # v2.27: the chat-only local model instead of Hermie
+        self.local = local  # v2.27: the chat-only local model to use instead of Hermie
         self.reply = ""
         self.error = None
         self.asking = ""  # the question the reply ends with, if any
@@ -846,6 +882,8 @@ class TurnJob:
             _record_reply(self.text, self.reply, self.id)
             return
         brain = {"brain": "local"} if self.local else {}
+        if self.local:
+            self.local = pick_local(self.local)
         ack_timer = threading.Timer(ACK_AFTER_S, self._ack)
         ack_timer.daemon = True
         ack_timer.start()
@@ -937,10 +975,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _wants_local(self):
         """v2.27: X-Pinecomm-Brain: local (the page's Hermie/Local toggle)
-        routes this transmission to the chat-only local model."""
-        return self.headers.get("X-Pinecomm-Brain", "").strip().lower() == "local"
+        routes this transmission to the chat-only local model, and X-Pinecomm-Local-Model
+        (v2.28) says which. Returns "" for Hermie."""
+        if self.headers.get("X-Pinecomm-Brain", "").strip().lower() != "local":
+            return ""
+        return self.headers.get("X-Pinecomm-Local-Model", "").strip() or "default"
 
-    def _ask_start(self, text, local=False):
+    def _ask_start(self, text, local=""):
         """Shared by GET/POST /ask: validate, start a TurnJob, return {"id"}
         immediately. The job runs to completion in its own thread; GET
         /reply?id=... reports pending/done. A failed brain call still ends
@@ -1110,7 +1151,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
             self._ask_start(qs.get("text", [""])[0],
-                            local=qs.get("brain", [""])[0].strip().lower() == "local")
+                            local=(qs.get("model", [""])[0].strip() or "default")
+                            if qs.get("brain", [""])[0].strip().lower() == "local" else "")
         elif self.path.startswith("/reply"):
             # GET /reply?id=...&token=... (v2.5): poll an /ask job.
             # -> {"status":"pending"} or {"status":"done","reply": "..."}
@@ -1192,11 +1234,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_file(fp)
             else:
                 self._send(404, b"not found", "text/plain")
-        elif self.path == "/local":  # v2.27: does this server have a local model? (shows the page's button)
+        elif self.path == "/local":  # v2.27: which local models are there? (none hides the page's button)
             if self.headers.get("X-Pinecomm-Token") != TOKEN:
                 self._send(403, b'{"error":"bad token"}', "application/json")
                 return
-            self._send(200, json.dumps({"ok": check_local()[0]}).encode(), "application/json")
+            self._send(200, json.dumps({"models": local_models()[0]}).encode(), "application/json")
         elif self.path == "/status":
             # Server-truth busy indicator (v2.1): is a turn in flight right now?
             if self.headers.get("X-Pinecomm-Token") != TOKEN:
@@ -1767,8 +1809,8 @@ def _check_recall(quick):
 
 
 def _check_local(quick):
-    ok, message = check_local()
-    if ok:
+    models, message = local_models()
+    if models:
         return "ok", message, ""
     return "skip", message + ". It's optional: the page hides its Hermie/Local button without one", ""
 
